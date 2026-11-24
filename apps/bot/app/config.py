@@ -29,7 +29,8 @@ class Settings(BaseSettings):
 
     max_upload_mb: int = 50
     rate_per_minute: int = 5
-    rate_per_day: int = 30
+    # Downloads per user per UTC day. 0 = unlimited (default). Counted either way (/status, stats).
+    daily_download_limit: int = 0
     worker_concurrency: int = 2
     max_job_attempts: int = 3
     # Per-job download folders live here and are deleted right after the file is sent.

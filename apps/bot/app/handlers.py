@@ -52,7 +52,7 @@ def _handle_message(msg: dict, tg: TelegramClient) -> None:
         return
 
     s = get_settings()
-    allowed, retry_after = store.rate_limit_hit(user_id, s.rate_per_minute, s.rate_per_day)
+    allowed, retry_after = store.rate_limit_hit(user_id, s.rate_per_minute, s.daily_download_limit)
     if not allowed:
         tg.send_message(chat_id, messages.rate_limited(retry_after))
         return
@@ -84,7 +84,7 @@ def _handle_command(text: str, chat_id: int, user_id: int, tg: TelegramClient) -
     elif cmd == "/terms":
         tg.send_message(chat_id, messages.terms(s.terms_url))
     elif cmd == "/status":
-        tg.send_message(chat_id, messages.status(store.usage_today(user_id), s.rate_per_day))
+        tg.send_message(chat_id, messages.status(store.usage_today(user_id), s.daily_download_limit))
     elif cmd == "/cancel":
         token = store.active_job(user_id)
         if token:

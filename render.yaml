@@ -42,8 +42,8 @@ services:
         value: "50"
       - key: RATE_PER_MINUTE
         value: "5"
-      - key: RATE_PER_DAY
-        value: "30"
+      - key: DAILY_DOWNLOAD_LIMIT   # 0 = unlimited
+        value: "0"
       - key: WORKER_CONCURRENCY
         value: "2"
       - key: MAX_JOB_ATTEMPTS

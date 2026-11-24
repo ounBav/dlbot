@@ -63,3 +63,8 @@ def test_start_shows_open_app_button_only_when_mini_app_is_configured(monkeypatc
     assert sent[0] is None
     button = sent[1]["inline_keyboard"][0][0]
     assert button == {"text": messages.OPEN_APP, "web_app": {"url": "https://app.example"}}
+
+
+def test_status_without_daily_limit():
+    assert messages.status(12, 0) == "📊 Requests today: 12\nNo daily limit."
+    assert "Remaining: 18" in messages.status(12, 30)

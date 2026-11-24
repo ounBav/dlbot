@@ -418,7 +418,8 @@ def _keys(user_id: int, now: int) -> tuple[str, str]:
 
 
 def rate_limit_hit(user_id: int, per_minute: int, per_day: int) -> tuple[bool, int]:
-    """Count one request (fixed windows: minute and UTC day). Returns (allowed, retry_after_seconds)."""
+    """Count one request (fixed windows: minute and UTC day). Returns (allowed, retry_after_seconds).
+    per_day 0 = no daily cap (the day counter still runs for /status and stats)."""
     now = int(time.time())
     minute_key, day_key = _keys(user_id, now)
     s = get_store()
@@ -426,7 +427,7 @@ def rate_limit_hit(user_id: int, per_minute: int, per_day: int) -> tuple[bool, i
     day_count = s.kv_incr(day_key, 90000)
     if minute_count > per_minute:
         return False, 60 - (now % 60)
-    if day_count > per_day:
+    if per_day > 0 and day_count > per_day:
         return False, 86400 - (now % 86400)
     return True, 0
 
@@ -434,8 +435,11 @@ def rate_limit_hit(user_id: int, per_minute: int, per_day: int) -> tuple[bool, i
 def reserve_daily(user_id: int, n: int, per_day: int) -> tuple[bool, int]:
     """Count n downloads at once against today's quota, all or nothing (Mini App profile batch).
     Returns (allowed, remaining_today). The per-minute window does not apply to a batch: its size
-    is capped by PROFILE_MAX_SEND instead."""
+    is capped by PROFILE_MAX_SEND instead. per_day 0 = unlimited: always allowed, remaining is -1."""
     _, day_key = _keys(user_id, int(time.time()))
+    if per_day <= 0:
+        get_store().kv_add_within(day_key, n, 10**9, 90000)
+        return True, -1
     ok, used = get_store().kv_add_within(day_key, n, per_day, 90000)
     return ok, max(per_day - used, 0)
 

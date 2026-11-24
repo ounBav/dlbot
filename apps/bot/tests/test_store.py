@@ -37,6 +37,16 @@ def test_rate_limit_per_day_and_usage(monkeypatch):
     assert store.usage_today(8) == 0
 
 
+def test_daily_limit_zero_means_unlimited_but_still_counts(monkeypatch):
+    clock = [1_700_000_000]
+    monkeypatch.setattr(store.time, "time", lambda: clock[0])
+    for _ in range(40):
+        assert store.rate_limit_hit(7, per_minute=100, per_day=0)[0]
+        clock[0] += 61
+    assert store.reserve_daily(7, 500, per_day=0) == (True, -1)
+    assert store.usage_today(7) == 540
+
+
 def test_claim_is_one_shot_per_format():
     assert store.claim("tok", "video") is True
     assert store.claim("tok", "video") is False

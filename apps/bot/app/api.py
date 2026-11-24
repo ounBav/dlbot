@@ -162,7 +162,7 @@ def me(user: dict = Depends(current_user)):
     return {
         "user": {"id": user["id"], "first_name": user.get("first_name", ""), "username": user.get("username")},
         "usage_today": store.usage_today(user["id"]),
-        "limit_per_day": s.rate_per_day,
+        "limit_per_day": s.daily_download_limit or None,   # None = unlimited
         "limit_per_minute": s.rate_per_minute,
         "max_upload_mb": s.max_upload_mb,
         # Hosts let the UI hint "TikTok link detected" without a second copy of the allow-list.
@@ -240,7 +240,7 @@ def create_download(body: DownloadIn, user: dict = Depends(current_user), tg: Te
     if active is not None:    # one active job per user; checked before the quota is spent
         raise _fail(409, "E-BUSY", id=active["id"])
     s = get_settings()
-    allowed, retry_after = store.rate_limit_hit(user_id, s.rate_per_minute, s.rate_per_day)
+    allowed, retry_after = store.rate_limit_hit(user_id, s.rate_per_minute, s.daily_download_limit)
     if not allowed:
         raise _fail(429, "E-RATELIMIT", retry_after=retry_after)
 
@@ -380,7 +380,7 @@ def send_profile_videos(scan_id: str, body: SendIn, user: dict = Depends(current
 
     _remember(user)
     s = get_settings()
-    allowed, remaining = store.reserve_daily(user_id, len(picked), s.rate_per_day)
+    allowed, remaining = store.reserve_daily(user_id, len(picked), s.daily_download_limit)
     if not allowed:
         if remaining <= 0:
             now = int(datetime.now(timezone.utc).timestamp())

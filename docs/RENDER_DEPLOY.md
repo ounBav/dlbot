@@ -40,7 +40,7 @@ git push main ──▶ GitHub Actions: compileall + pytest + docker build   (ch
 | `TERMS_URL` | optional | `https://example.com/terms` |
 | `MINIAPP_URL` | optional | `https://bot-miniapp.onrender.com/` (enables the Mini App button) |
 | `POLL_TIMEOUT` | no | `25` |
-| `MAX_UPLOAD_MB`, `RATE_PER_MINUTE`, `RATE_PER_DAY` | no | `50`, `5`, `30` |
+| `MAX_UPLOAD_MB`, `RATE_PER_MINUTE`, `DAILY_DOWNLOAD_LIMIT` | no | `50`, `5`, `0` (0 = no daily limit) |
 | `WORKER_CONCURRENCY`, `MAX_JOB_ATTEMPTS`, `TEMP_DIR` | no | `2`, `3`, `tmp` |
 | `FILE_TTL_MIN` | no | `15`: Mini App "Save to device" links expire and the file is deleted after this |
 | `INFO_RATE_PER_MINUTE` | no | `20`: Mini App link previews per user per minute |

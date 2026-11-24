@@ -191,7 +191,7 @@ class FakeTg:
 @pytest.fixture
 def client(monkeypatch):
     store.reset()
-    settings = Settings(_env_file=None, bot_token=TOKEN, rate_per_day=30, profile_max_send=5,
+    settings = Settings(_env_file=None, bot_token=TOKEN, daily_download_limit=30, profile_max_send=5,
                         profile_max_videos=40, profile_scan_rate_per_minute=3)
     monkeypatch.setattr(api, "get_settings", lambda: settings)
     calls = []
@@ -388,7 +388,7 @@ def test_failed_device_job_sends_nothing(monkeypatch):
 def big(monkeypatch):
     """A 25-video listing, waves of 10, quota large enough for "Select all"."""
     store.reset()
-    settings = Settings(_env_file=None, bot_token=TOKEN, rate_per_day=100, profile_max_videos=40,
+    settings = Settings(_env_file=None, bot_token=TOKEN, daily_download_limit=100, profile_max_videos=40,
                         profile_batch_size=10)
     monkeypatch.setattr(api, "get_settings", lambda: settings)
     monkeypatch.setattr(profiles, "scan", lambda username, limit, attempts=2: profiles.ProfileScan(

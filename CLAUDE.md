@@ -108,7 +108,7 @@ Reference IDs from the system analysis. Implement and test each.
 | FR-04 | TikTok no-watermark when the extractor exposes it; otherwise say so | **TODO** (see Phase 3) |
 | FR-05 | Reject invalid/unsupported links clearly | Done |
 | FR-06 | Progress states queued → downloading → uploading | Done (message edits) |
-| FR-07 | Rate limit 5/min, 30/day, configurable | Done (`store.rate_limit_hit`, tested) |
+| FR-07 | Rate limit 5/min; daily cap `DAILY_DOWNLOAD_LIMIT` (0 = unlimited, the default since 2026-11-24) | Done (`store.rate_limit_hit`, tested) |
 | FR-08 | Refuse files over limit, suggest audio | Done |
 | FR-09 | Instant resend via cached `file_id` | Done (in memory; lost on restart) |
 | FR-10 | Log each request | Done (in-memory request log, last 5000, lost on restart) + JSON logs |

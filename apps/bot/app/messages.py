@@ -104,6 +104,9 @@ def terms(url: str) -> str:
 
 
 def status(used_today: int, limit_per_day: int) -> str:
+    """/status. limit_per_day 0 = DAILY_DOWNLOAD_LIMIT off (unlimited)."""
+    if limit_per_day <= 0:
+        return f"📊 Requests today: {used_today}\nNo daily limit."
     remaining = max(limit_per_day - used_today, 0)
     return f"📊 Requests today: {used_today}/{limit_per_day}\nRemaining: {remaining}"
 

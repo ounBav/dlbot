@@ -29,7 +29,7 @@ class FakeTg:
 @pytest.fixture
 def tg(monkeypatch):
     store.reset()
-    settings = SimpleNamespace(rate_per_minute=5, rate_per_day=30, miniapp_url="", terms_url="",
+    settings = SimpleNamespace(rate_per_minute=5, daily_download_limit=30, miniapp_url="", terms_url="",
                                admin_id_set={ADMIN})
     monkeypatch.setattr(handlers, "get_settings", lambda: settings)
     yield FakeTg()
