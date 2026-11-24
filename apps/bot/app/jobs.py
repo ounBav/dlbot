@@ -4,8 +4,10 @@ Shared by the chat flow (inline button callback) and the Mini App API so both be
 Chat delivery: the status message (chat_id, message_id) must already exist; the worker edits it.
 Device delivery (Mini App "Save to device"): no chat message; the worker keeps the file behind a
 short-lived link instead of uploading it to Telegram.
-Chat delivery without a status message (message_id None): Mini App TikTok profile batches, which
-post one summary message for the whole batch instead.
+Chat delivery without a status message (message_id None): videos of a Mini App TikTok profile bulk
+job (`bulk` = {"bulk_id", "bulk_idx"}), which share one progress message (app/batches.py). Their
+jobs carry the bulk fields so the worker can report back, and never become the user's "active" job
+(chat /cancel and the single-download E-BUSY check look at the bulk job instead).
 """
 
 from . import messages, store
@@ -20,7 +22,7 @@ def cache_key(fmt: str, quality: int | None) -> str:
 
 def submit(tg: TelegramClient, *, token: str, user_id: int, chat_id: int | None, message_id: int | None,
            url: str, platform: str, fmt: str, source: str = "chat", quality: int | None = None,
-           delivery: str = "chat", title: str | None = None) -> str | None:
+           delivery: str = "chat", title: str | None = None, bulk: dict | None = None) -> str | None:
     """Return the request id of the queued job, or None if it was served from cache."""
     if fmt == "audio":
         quality = None
@@ -51,9 +53,12 @@ def submit(tg: TelegramClient, *, token: str, user_id: int, chat_id: int | None,
     if delivery != "chat":
         job["delivery"] = delivery
     if title:
-        job["title"] = title[:200]   # names the video in a batch failure note (no status message)
+        job["title"] = title[:200]
+    if bulk:
+        job.update(bulk_id=bulk["bulk_id"], bulk_idx=bulk["bulk_idx"])
     store.enqueue(job)
-    store.set_active(user_id, token)
+    if not bulk:
+        store.set_active(user_id, token)
     if delivery == "chat" and message_id is not None:
         tg.edit_message(chat_id, message_id, messages.QUEUED)
     return db_id

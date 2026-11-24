@@ -78,7 +78,7 @@ def bot(monkeypatch, tmp_path):
         monkeypatch.setattr(target, "get_settings", lambda: settings)
     monkeypatch.setattr("app.handlers.get_settings", lambda: settings)
     tg = FakeTg()
-    monkeypatch.setattr(main, "TelegramClient", lambda token: tg)
+    monkeypatch.setattr(main, "TelegramClient", lambda token, **kw: tg)
     with TestClient(main.app) as client:
         yield client, tg, tmp_path
     store.reset()

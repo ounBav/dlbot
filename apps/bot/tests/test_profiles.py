@@ -1,4 +1,6 @@
-"""TikTok profile tab: username parsing, flat listing mapping, one-time scan state, batch send."""
+"""TikTok profile tab: username parsing, flat listing mapping, one-time scan state, send (bulk job API).
+
+The bulk job queue itself (batches, concurrency, cancel, resume) is tested in test_batches.py."""
 
 import time
 
@@ -173,27 +175,40 @@ def test_reserve_daily_is_all_or_nothing_and_can_be_released():
 
 class FakeTg:
     def __init__(self):
-        self.sent, self.cached, self.fail_send = [], [], False
+        self.sent, self.edits, self.cached, self.fail_send = [], [], [], False
 
     def send_message(self, chat_id, text, reply_markup=None):
         if self.fail_send:
             raise TelegramError("Forbidden: bot can't initiate conversation with a user")
-        self.sent.append((chat_id, text))
+        self.sent.append((chat_id, text, reply_markup))
         return {"message_id": 900 + len(self.sent)}
 
-    def edit_message(self, chat_id, message_id, text):
-        raise AssertionError("batch jobs have no status message to edit")
+    def edit_message(self, chat_id, message_id, text, reply_markup=None):
+        self.edits.append((chat_id, message_id, text, reply_markup))
 
     def send_cached(self, chat_id, fmt, file_id, caption):
         self.cached.append((chat_id, fmt, file_id))
 
 
+def make_client(monkeypatch, settings):
+    store.reset()
+    batches.reset()
+    for module in (api, batches):
+        monkeypatch.setattr(module, "get_settings", lambda: settings)
+    tg = FakeTg()
+    app = FastAPI()
+    app.include_router(api.router)
+    app.dependency_overrides[api.get_tg] = lambda: tg
+    c = TestClient(app)
+    c.headers["Authorization"] = (
+        f"tma {make_init_data(auth_date=int(time.time()), user={'id': USER_ID, 'first_name': 'Ann'})}")
+    return c, tg
+
+
 @pytest.fixture
 def client(monkeypatch):
-    store.reset()
     settings = Settings(_env_file=None, bot_token=TOKEN, daily_download_limit=30, profile_max_send=5,
                         profile_max_videos=40, profile_scan_rate_per_minute=3)
-    monkeypatch.setattr(api, "get_settings", lambda: settings)
     calls = []
 
     def fake_scan(username, limit, attempts=2):
@@ -205,13 +220,7 @@ def client(monkeypatch):
             profiles._video(entry(i), username) for i in range(n)])
 
     monkeypatch.setattr(profiles, "scan", fake_scan)
-    tg = FakeTg()
-    app = FastAPI()
-    app.include_router(api.router)
-    app.dependency_overrides[api.get_tg] = lambda: tg
-    c = TestClient(app)
-    c.headers["Authorization"] = (
-        f"tma {make_init_data(auth_date=int(time.time()), user={'id': USER_ID, 'first_name': 'Ann'})}")
+    c, tg = make_client(monkeypatch, settings)
     return c, tg, calls
 
 
@@ -236,6 +245,11 @@ def test_scan_all_is_capped_by_profile_max_videos(client):
     data = scan(c, limit="all").json()
     assert calls == [("abc", 40)]
     assert data["count"] == 12 and data["truncated"] is False
+
+
+def test_profile_defaults_allow_500_videos():
+    s = Settings(_env_file=None, bot_token=TOKEN)
+    assert (s.profile_max_videos, s.profile_max_send, s.batch_size, s.batch_concurrency) == (500, 500, 10, 2)
 
 
 def test_scan_rejects_bad_input(client):
@@ -268,26 +282,30 @@ def test_new_scan_replaces_the_previous_one(client):
     assert r.status_code == 410 and r.json()["detail"]["code"] == "E-SCANGONE"
 
 
-def test_send_queues_chat_jobs_posts_one_message_and_forgets_the_scan(client):
+def test_send_creates_one_job_with_one_progress_message_and_forgets_the_scan(client):
     c, tg, _ = client
     data = scan(c).json()
     ids = [v["id"] for v in data["videos"][:3]]
     r = c.post(f"/api/tiktok/scan/{data['scan_id']}/send", json={"video_ids": ids + [ids[0], "999999"]})
     assert r.status_code == 200, r.text
     body = r.json()
-    assert body["queued"] == 3 and [i["video_id"] for i in body["items"]] == ids
-    assert tg.sent == [(USER_ID, messages.from_profile(3, "abc"))]
+    assert body["total"] == 3 and body["state"] == "running" and (body["batch"], body["batches"]) == (1, 1)
+    assert [i["video_id"] for i in body["items"]] == ids and body["pending"] == 3
+    # one progress message with a Cancel button
+    assert len(tg.sent) == 1
+    chat_id, text, keyboard = tg.sent[0]
+    assert chat_id == USER_ID and text == messages.bulk_progress("abc", 3, 1, 1, 0, 0)
+    assert keyboard == batches.cancel_keyboard(body["id"])
     assert store.get_scan(USER_ID) is None           # one-time listing
     assert store.usage_today(USER_ID) == 3
 
-    queued = [store.dequeue(0) for _ in range(3)]
-    assert [j["url"] for j in queued] == [data["videos"][i]["url"] for i in range(3)]
+    assert batches.tick(tg) == 2                     # BATCH_CONCURRENCY=2
+    queued = [store.dequeue(0) for _ in range(2)]
+    assert [j["url"] for j in queued] == [data["videos"][i]["url"] for i in range(2)]
     assert all(j["message_id"] is None and j["chat_id"] == USER_ID and j["fmt"] == "video"
-               and "delivery" not in j for j in queued)
-    assert queued[0]["title"] == "clip 0"
-    # The jobs are visible to the Mini App like any other download.
-    job = c.get(f"/api/downloads/{body['items'][0]['id']}").json()
-    assert job["status"] == "queued" and job["delivery"] == "chat" and job["title"] == "clip 0"
+               and j["bulk_id"] == body["id"] and "delivery" not in j for j in queued)
+    assert [j["bulk_idx"] for j in queued] == [0, 1] and queued[0]["title"] == "clip 0"
+    assert store.active_job(USER_ID) is None         # bulk videos never become the single active job
 
     again = c.post(f"/api/tiktok/scan/{data['scan_id']}/send", json={"video_ids": ids})
     assert again.status_code == 410
@@ -297,11 +315,12 @@ def test_send_uses_the_file_id_cache(client, monkeypatch):
     c, tg, _ = client
     data = scan(c).json()
     monkeypatch.setattr(store, "cache_get", lambda h, fmt: "FILEID")
-    body = c.post(f"/api/tiktok/scan/{data['scan_id']}/send",
-                  json={"video_ids": [data["videos"][0]["id"]]}).json()
-    item = body["items"][0]
-    assert (item["video_id"], item["id"], item["status"]) == (data["videos"][0]["id"], None, "done")
-    assert body["state"] == "done" and body["done"] == 1
+    job_id = c.post(f"/api/tiktok/scan/{data['scan_id']}/send",
+                    json={"video_ids": [data["videos"][0]["id"]]}).json()["id"]
+    batches.tick(tg)                                 # served from cache: final at once
+    batches.tick(tg)                                 # everything final: the job finishes
+    view = c.get(f"/api/tiktok/batches/{job_id}").json()
+    assert view["state"] == "done" and view["done"] == 1
     assert tg.cached == [(USER_ID, "video", "FILEID")]
 
 
@@ -316,7 +335,7 @@ def test_send_limits(client):
     assert store.get_scan(USER_ID) is not None        # a refused send keeps the listing
 
 
-def test_send_respects_the_daily_quota(client):
+def test_send_respects_the_daily_quota_when_one_is_set(client):
     c, _, _ = client
     data = scan(c).json()
     store.reserve_daily(USER_ID, 28, per_day=30)
@@ -328,6 +347,17 @@ def test_send_respects_the_daily_quota(client):
     assert r.json()["detail"]["code"] == "E-RATELIMIT" and r.json()["detail"]["retry_after"] > 0
 
 
+def test_send_has_no_daily_cap_by_default(monkeypatch):
+    settings = Settings(_env_file=None, bot_token=TOKEN, profile_max_videos=40)
+    monkeypatch.setattr(profiles, "scan", lambda username, limit, attempts=2: profiles.ProfileScan(
+        username=username, nickname="", videos=[profiles._video(entry(i), username) for i in range(40)]))
+    c, _ = make_client(monkeypatch, settings)
+    store.reserve_daily(USER_ID, 1000, per_day=0)    # far past the old 30/day
+    data = scan(c, limit="all").json()
+    r = c.post(f"/api/tiktok/scan/{data['scan_id']}/send", json={"video_ids": [v["id"] for v in data["videos"]]})
+    assert r.status_code == 200 and r.json()["total"] == 40
+
+
 def test_send_without_a_started_chat_refunds_the_quota(client):
     c, tg, _ = client
     data = scan(c).json()
@@ -336,6 +366,7 @@ def test_send_without_a_started_chat_refunds_the_quota(client):
     assert r.status_code == 409 and r.json()["detail"]["code"] == "E-NOCHAT"
     assert store.usage_today(USER_ID) == 0
     assert store.get_scan(USER_ID) is not None        # the user can tap Start and send again
+    assert batches.active_for(USER_ID) is None
 
 
 def test_discard_forgets_the_listing(client):
@@ -350,6 +381,7 @@ def test_profile_endpoints_need_init_data(client):
     c, _, _ = client
     assert c.post("/api/tiktok/scan", json={"username": "abc"}, headers={"Authorization": ""}).status_code == 401
     assert c.post("/api/tiktok/scan/discard", headers={"Authorization": ""}).status_code == 401
+    assert c.get("/api/tiktok/batches/active", headers={"Authorization": ""}).status_code == 401
 
 
 # --------------------------------------------------------------------------- jobs / worker
@@ -361,16 +393,7 @@ def test_submit_without_status_message_does_not_edit(monkeypatch):
                         url="https://www.tiktok.com/@a/video/7000000000000000001", platform="tiktok",
                         fmt="video", source="profile", title="My clip")
     assert db_id and store.get_progress(db_id)["title"] == "My clip"
-
-
-def test_failed_batch_job_tells_the_chat_which_video(monkeypatch):
-    store.reset()
-    tg = FakeTg()
-    monkeypatch.setattr(worker, "get_settings", lambda: Settings(_env_file=None, bot_token=TOKEN))
-    job = {"db_id": "12345678-aaaa", "chat_id": 5, "message_id": None, "user_id": 5, "title": "My clip"}
-    worker._fail(job, "E-PRIVATE", tg, extra={})
-    assert len(tg.sent) == 1 and tg.sent[0][0] == 5
-    assert "My clip" in tg.sent[0][1] and "Ref: 12345678" in tg.sent[0][1]
+    assert tg.edits == []
 
 
 def test_failed_device_job_sends_nothing(monkeypatch):
@@ -379,138 +402,7 @@ def test_failed_device_job_sends_nothing(monkeypatch):
     monkeypatch.setattr(worker, "get_settings", lambda: Settings(_env_file=None, bot_token=TOKEN))
     worker._fail({"db_id": "x" * 12, "chat_id": None, "message_id": None, "user_id": 5,
                   "delivery": "device"}, "E-FAILED", tg, extra={})
-    assert tg.sent == []
-
-
-# --------------------------------------------------------------------------- batch queue (waves)
-
-@pytest.fixture
-def big(monkeypatch):
-    """A 25-video listing, waves of 10, quota large enough for "Select all"."""
-    store.reset()
-    settings = Settings(_env_file=None, bot_token=TOKEN, daily_download_limit=100, profile_max_videos=40,
-                        profile_batch_size=10)
-    monkeypatch.setattr(api, "get_settings", lambda: settings)
-    monkeypatch.setattr(profiles, "scan", lambda username, limit, attempts=2: profiles.ProfileScan(
-        username=username, nickname="", videos=[profiles._video(entry(i), username) for i in range(25)]))
-    tg = FakeTg()
-    app = FastAPI()
-    app.include_router(api.router)
-    app.dependency_overrides[api.get_tg] = lambda: tg
-    c = TestClient(app)
-    c.headers["Authorization"] = (
-        f"tma {make_init_data(auth_date=int(time.time()), user={'id': USER_ID, 'first_name': 'Ann'})}")
-    data = scan(c, limit="all").json()
-    return c, tg, data
-
-
-def drain():
-    jobs_ = []
-    while (j := store.dequeue(0)) is not None:
-        jobs_.append(j)
-    return jobs_
-
-
-def finish(job, status="done"):
-    store.finish_request(job["db_id"], status)
-    store.set_progress(job["db_id"], stage=status)
-
-
-def send_all(c, data):
-    return c.post(f"/api/tiktok/scan/{data['scan_id']}/send",
-                  json={"video_ids": [v["id"] for v in data["videos"]]})
-
-
-def test_select_all_queues_the_first_wave_only(big):
-    c, tg, data = big
-    assert data["max_send"] == 40 and data["batch_size"] == 10
-    r = send_all(c, data)
-    assert r.status_code == 200, r.text
-    body = r.json()
-    assert body["total"] == 25 and body["waves"] == 3 and body["wave"] == 1 and body["queued"] == 10
-    assert body["waiting"] == 15 and body["state"] == "running"
-    assert [i["wave"] for i in body["items"]] == [1] * 10 + [2] * 10 + [3] * 5
-    assert tg.sent == [(USER_ID, messages.from_profile(25, "abc"))]   # one message for the batch
-    assert store.usage_today(USER_ID) == 25
-    assert len(drain()) == 10
-
-
-def test_next_wave_starts_only_when_the_current_one_is_over(big):
-    c, tg, data = big
-    batch_id = send_all(c, data).json()["id"]
-    wave1 = drain()
-    for j in wave1[:9]:
-        finish(j)
-    assert batches.tick(tg) == 0 and drain() == []           # one video still running
-    finish(wave1[9], "failed")
-    assert batches.tick(tg) == 10
-    wave2 = drain()
-    assert [j["url"] for j in wave2] == [v["url"] for v in data["videos"][10:20]]
-    assert batches.tick(tg) == 0                               # never released twice
-    for j in wave2:
-        finish(j)
-    assert batches.tick(tg) == 5
-    for j in drain():
-        finish(j)
-    view = c.get(f"/api/tiktok/batches/{batch_id}").json()
-    assert view["state"] == "done" and view["done"] == 24 and view["failed"] == 1 and view["wave"] == 3
-
-
-def test_cancel_drops_waiting_videos_refunds_them_and_flags_running_ones(big):
-    c, tg, data = big
-    batch_id = send_all(c, data).json()["id"]
-    wave1 = drain()
-    view = c.post(f"/api/tiktok/batches/{batch_id}/cancel").json()
-    assert view["cancelled"] == 15 and view["state"] == "running"   # wave 1 still has to stop
-    assert store.usage_today(USER_ID) == 10                            # 15 never-started refunded
-    assert all(store.is_cancelled(j["token"]) for j in wave1)
-    for j in wave1:
-        finish(j, "cancelled")
-    assert batches.tick(tg) == 0 and drain() == []
-    assert c.get(f"/api/tiktok/batches/{batch_id}").json()["state"] == "cancelled"
-    c.post(f"/api/tiktok/batches/{batch_id}/cancel")                  # idempotent: no double refund
-    assert store.usage_today(USER_ID) == 10
-
-
-def test_one_running_batch_per_user(big):
-    c, _, data = big
-    first = send_all(c, data).json()["id"]
-    again = scan(c, limit="all").json()
-    r = send_all(c, again)
-    assert r.status_code == 409 and r.json()["detail"] == {"code": "E-BUSY", "id": first}
-    assert store.usage_today(USER_ID) == 25                            # nothing reserved
-
-
-def test_a_lost_job_does_not_block_the_batch(big):
-    c, tg, data = big
-    send_all(c, data)
-    for j in drain():
-        store.get_store()._progress.pop(j["db_id"])                   # progress expired, row not final
-    assert batches.tick(tg) == 10
-
-
-def test_batches_are_private(big):
-    c, _, data = big
-    batch_id = send_all(c, data).json()["id"]
-    assert batches.view(batch_id, 999) is None and batches.cancel(batch_id, 999) is None
-    assert c.get("/api/tiktok/batches/nope").status_code == 404
-    assert c.post("/api/tiktok/batches/nope/cancel").status_code == 404
-
-
-def test_dispatcher_errors_do_not_stop_other_batches(big, monkeypatch):
-    _, tg, _ = big
-    store.put_batch("a", {}, 60)
-    store.put_batch("b", {}, 60)
-    calls = []
-
-    def flaky(tg_, batch_id):
-        calls.append(batch_id)
-        if batch_id == "a":
-            raise RuntimeError("boom")
-        return 3
-
-    monkeypatch.setattr(batches, "release", flaky)
-    assert batches.tick(tg) == 3 and calls == ["a", "b"]
+    assert tg.sent == [] and tg.edits == []
 
 
 def test_worker_pool_runs_the_batch_dispatcher(monkeypatch):

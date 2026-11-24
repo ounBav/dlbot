@@ -174,7 +174,7 @@ def me(user: dict = Depends(current_user)):
         "file_ttl_min": s.file_ttl_min,
         "profile_max_videos": max(1, s.profile_max_videos),
         "profile_max_send": _max_send(),
-        "profile_batch_size": _batch_size(),
+        "batch_size": _batch_size(),
     }
 
 
@@ -223,7 +223,11 @@ class DownloadIn(BaseModel):
 
 
 def _active_job(user_id: int) -> dict | None:
-    for row in store.recent_requests(user_id, limit=5):
+    """The user's running single download. Bulk-job videos (source "profile") do not count: a
+    500-video job must not block single downloads for hours."""
+    for row in store.recent_requests(user_id, limit=20):
+        if row.get("source") == "profile":
+            continue
         view = _job_view(row)
         if view["status"] not in FINAL_STAGES:
             return view
@@ -300,7 +304,7 @@ def _max_send() -> int:
 
 
 def _batch_size() -> int:
-    return max(1, get_settings().profile_batch_size)
+    return max(1, get_settings().batch_size)
 
 
 def _video_view(v: dict) -> dict:
@@ -358,10 +362,11 @@ class SendIn(BaseModel):
 @router.post("/tiktok/scan/{scan_id}/send")
 def send_profile_videos(scan_id: str, body: SendIn, user: dict = Depends(current_user),
                         tg: TelegramClient = Depends(get_tg)):
-    """Queue the picked videos as one batch, then forget the listing (one-time).
+    """Turn the picked videos into one bulk job, then forget the listing (one-time).
 
-    The batch is fed to the workers PROFILE_BATCH_SIZE videos at a time (app/batches.py); this call
-    releases the first wave. Follow it with GET /tiktok/batches/{id}. One running batch per user.
+    The job is processed in batches of BATCH_SIZE by the dispatcher (app/batches.py); its state is
+    written to the job store so it survives a restart. The chat gets one progress message (edited,
+    with a Cancel button). Follow it with GET /tiktok/batches/{id}. One running job per user.
     """
     user_id = user["id"]
     scan = store.get_scan(user_id)
@@ -387,38 +392,49 @@ def send_profile_videos(scan_id: str, body: SendIn, user: dict = Depends(current
             raise _fail(429, "E-RATELIMIT", retry_after=86400 - (now % 86400))
         raise _fail(429, "E-QUOTA", remaining=remaining)
 
-    try:   # one summary message per batch; it also proves the user has started the bot
-        tg.send_message(user_id, messages.from_profile(len(picked), scan["username"]))
+    job_id = batches.new_id()
+    size = _batch_size()
+    text = messages.bulk_progress(scan["username"], len(picked), 1, -(-len(picked) // size), 0, 0)
+    try:   # the progress message; it also proves the user has started the bot
+        msg = tg.send_message(user_id, text, reply_markup=batches.cancel_keyboard(job_id))
     except TelegramError:
         store.release_daily(user_id, len(picked))
         raise _fail(409, "E-NOCHAT")
 
-    batch_id = batches.create(user_id, scan["username"], picked, _batch_size())
-    released = batches.release(tg, batch_id)
+    batches.create(job_id, user_id, scan["username"], picked, msg["message_id"])
     store.drop_scan(user_id, scan_id)   # one-time listing: gone once the videos are on their way
-    log.info("profile batch queued", extra={"user_id": user_id, "platform": "tiktok",
-                                            "code": f"n={len(picked)}"})
-    return {**batches.view(batch_id, user_id), "queued": released}
+    log.info("bulk job created", extra={"user_id": user_id, "platform": "tiktok", "code": f"n={len(picked)}"})
+    return batches.view(job_id, user_id, full=False)
 
 
-def _owned_batch(batch_id: str, user_id: int) -> dict:
-    data = batches.view(batch_id, user_id)
+def _owned_batch(batch_id: str, user_id: int, full: bool = False) -> dict:
+    data = batches.view(batch_id, user_id, full=full)
     if data is None:
         raise _fail(404, "E-NOTFOUND")
     return data
 
 
+@router.get("/tiktok/batches/active")
+def get_active_batch(user: dict = Depends(current_user)):
+    """The user's running bulk job with titles and thumbnails (the Mini App reopening), or null."""
+    job_id = batches.active_for(user["id"])
+    return {"batch": batches.view(job_id, user["id"], full=True) if job_id else None}
+
+
 @router.get("/tiktok/batches/{batch_id}")
-def get_batch(batch_id: str, user: dict = Depends(current_user)):
-    """Live state of a profile batch: per-video status, counts and the current wave. Read-only."""
-    return _owned_batch(batch_id, user["id"])
+def get_batch(batch_id: str, full: bool = False, user: dict = Depends(current_user)):
+    """Live state of a bulk job: counts, current batch and per-video status. Polled, so compact by
+    default; full=true adds url/title/thumbnail per video. Read-only."""
+    return _owned_batch(batch_id, user["id"], full=full)
 
 
 @router.post("/tiktok/batches/{batch_id}/cancel")
 def cancel_batch(batch_id: str, user: dict = Depends(current_user)):
-    """Stop a batch: videos not yet queued are dropped (quota refunded), running ones are cancelled."""
-    _owned_batch(batch_id, user["id"])
-    return batches.cancel(batch_id, user["id"])
+    """Stop a bulk job: pending videos are dropped (quota refunded), running ones are cancelled."""
+    data = batches.cancel(batch_id, user["id"])
+    if data is None:
+        raise _fail(404, "E-NOTFOUND")
+    return data
 
 
 @router.post("/tiktok/scan/discard")

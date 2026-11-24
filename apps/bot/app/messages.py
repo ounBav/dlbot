@@ -50,16 +50,58 @@ def from_miniapp(platform_label: str, fmt: str) -> str:
     return f"📱 {platform_label} link received from the app ({kind})."
 
 
-def from_profile(count: int, username: str) -> str:
-    """One message for a whole Mini App "TikTok profile" batch (no per-video status messages)."""
-    noun = "video" if count == 1 else "videos"
-    return f"📱 Sending {count} TikTok {noun} from @{html.escape(username)}. They will arrive here one by one."
+# --- Mini App "TikTok profile" bulk jobs (app/batches.py): one progress message, edited in place ---
+
+BULK_CANCEL_BUTTON = "🛑 Cancel"
+BULK_CANCEL_REQUESTED = "🛑 Cancelling. Videos already sent stay in the chat."
+BULK_NOT_RUNNING = "This bulk download has already finished."
+REPORT_CHUNK = 3800   # Telegram caps a message at 4096 characters
+
+_BULK_REASON = {
+    "E-PRIVATE": "private or login only",
+    "E-UNSUPPORTED": "can't be read",
+    "E-TOOBIG": "over {limit} MB even at 360p",
+}
 
 
-def batch_item_failed(code: str, title: str, ref: str, limit_mb: int) -> str:
-    """A profile-batch video failed. It has no status message to edit, so say which one."""
-    name = html.escape((title or "TikTok video")[:80])
-    return f"<b>{name}</b>\n{error(code, ref=ref, limit_mb=limit_mb)}"
+def bulk_progress(username: str, total: int, batch: int, batches: int, done: int, failed: int,
+                  resumed: bool = False) -> str:
+    """Progress of a running bulk job, e.g. "Batch 7/50 · 63/500 done · 2 failed"."""
+    noun = "video" if total == 1 else "videos"
+    line = f"Batch {batch}/{batches} · {done}/{total} done"
+    if failed:
+        line += f" · {failed} failed"
+    note = "\n🔄 The server restarted; continuing where it stopped." if resumed else ""
+    return f"📥 Sending {total} TikTok {noun} from @{html.escape(username)}\n{line}{note}"
+
+
+def bulk_finished(username: str, total: int, done: int, failed: int, cancelled: bool) -> str:
+    who = html.escape(username)
+    if cancelled:
+        return f"🛑 Cancelled @{who}: {done}/{total} sent."
+    tail = f" · {failed} not sent (list below)" if failed else ""
+    return f"✅ Finished @{who}: {done}/{total} sent{tail}."
+
+
+def bulk_report(failed: list[dict], limit_mb: int) -> list[str]:
+    """Links that were not sent, grouped by reason, split to fit Telegram's message size.
+    failed: [{"url", "status" ("failed" | "toobig"), "error_code"}]."""
+    if not failed:
+        return []
+    lines = [f"⚠️ <b>{len(failed)} not sent.</b> Open them on TikTok:"]
+    for it in failed:
+        code = "E-TOOBIG" if it["status"] == "toobig" else (it.get("error_code") or "E-FAILED")
+        reason = _BULK_REASON.get(code, "failed after retries").format(limit=limit_mb)
+        lines.append(f"• {html.escape(it['url'])} ({reason})")
+    chunks, current = [], ""
+    for line in lines:
+        if current and len(current) + len(line) + 1 > REPORT_CHUNK:
+            chunks.append(current)
+            current = ""
+        current = f"{current}\n{line}" if current else line
+    chunks.append(current)
+    return chunks
+
 
 # Telegram "Menu" button (setMyCommands). Same wording as HELP. /admin is deliberately hidden.
 BOT_COMMANDS = [

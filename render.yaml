@@ -58,6 +58,20 @@ services:
       # 0 = no length limit (CLAUDE.md open question Q4).
       - key: MAX_DURATION_SEC
         value: "0"
+      # TikTok profile bulk jobs (app/batches.py). Raise BATCH_CONCURRENCY only together with
+      # WORKER_CONCURRENCY and only on a plan with more RAM than free (512 MB).
+      - key: PROFILE_MAX_VIDEOS
+        value: "500"
+      - key: PROFILE_MAX_SEND
+        value: "500"
+      - key: BATCH_SIZE
+        value: "10"
+      - key: BATCH_CONCURRENCY
+        value: "2"
+      # Neon Postgres connection string (pooled endpoint, sslmode=require). Set it in the dashboard.
+      # Without it, running bulk jobs are lost on restart.
+      - key: DATABASE_URL
+        sync: false
 
   # Telegram Mini App: static files from apps/miniapp, no dependencies. Render builds it (a copy
   # plus one generated config.js) and redeploys only when apps/miniapp changes.

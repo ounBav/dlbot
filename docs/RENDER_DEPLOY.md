@@ -45,6 +45,10 @@ git push main ──▶ GitHub Actions: compileall + pytest + docker build   (ch
 | `FILE_TTL_MIN` | no | `15`: Mini App "Save to device" links expire and the file is deleted after this |
 | `INFO_RATE_PER_MINUTE` | no | `20`: Mini App link previews per user per minute |
 | `MAX_DURATION_SEC` | no | `0` = no limit (open question Q4) |
+| `DATABASE_URL` | recommended | Neon connection string (pooled, `?sslmode=require`). Durable bulk-job state; empty = running bulk jobs are lost on restart |
+| `PROFILE_MAX_VIDEOS`, `PROFILE_MAX_SEND` | no | `500`, `500` |
+| `BATCH_SIZE`, `BATCH_CONCURRENCY`, `BULK_PROGRESS_EDIT_SEC` | no | `10`, `2`, `5` |
+| `TG_SEND_INTERVAL_SEC`, `TG_MAX_RETRY_AFTER` | no | `1`, `60` |
 
 `bot-miniapp` (static site): `API_BASE_URL` (required, the bot service URL) and `BOT_USERNAME`
 (optional, without `@`; powers the "Open in Telegram" button when the page is opened in a browser).
@@ -52,8 +56,19 @@ git push main ──▶ GitHub Actions: compileall + pytest + docker build   (ch
 Memory: "Save to device" files live on the instance disk under `TEMP_DIR` for up to `FILE_TTL_MIN`.
 With `MAX_UPLOAD_MB=50` and `WORKER_CONCURRENCY=2` that stays small; keep both as they are on a 512 MB plan.
 
-Delete leftovers from the old setup; they are ignored but confusing: `DATABASE_URL`, `DB_*`,
-`REDIS_URL`, `WEBHOOK_SECRET`, `PUBLIC_BASE_URL`.
+Delete leftovers from the old setup; they are ignored but confusing: `DB_*`, `REDIS_URL`,
+`WEBHOOK_SECRET`, `PUBLIC_BASE_URL`, `RATE_PER_DAY` (replaced by `DAILY_DOWNLOAD_LIMIT`).
+**`DATABASE_URL` is used again** (bulk-job state, since 2026-11-24): replace any old value with the
+Neon connection string before deploying, or remove it. The bot creates its two tables
+(`bulk_jobs`, `bulk_items`) itself on startup.
+
+### Neon setup (once)
+
+1. Create a free Neon project (region close to the Render region), database `neondb`.
+2. Copy the **pooled** connection string (host contains `-pooler`), keep `?sslmode=require`.
+3. Set it as `DATABASE_URL` on the bot service. Logs on the next start: `bulk job store: postgres`.
+   If Neon is unreachable at startup the bot still starts and logs `E-DB` (bulk jobs then live in
+   memory until the next restart).
 
 ## Deploy: existing Docker web service (e.g. `dlbot-d2zj`)
 

@@ -19,7 +19,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from yt_dlp.version import __version__ as yt_dlp_version
 
-from . import api, messages, store
+from . import api, batches, jobstore, messages, store
 from .config import get_settings
 from .log import setup_logging
 from .poller import Poller
@@ -57,7 +57,8 @@ async def lifespan(_: FastAPI):
     _started_at = time.monotonic()
 
     s = get_settings()
-    tg_client = TelegramClient(s.bot_token)
+    tg_client = TelegramClient(s.bot_token, min_interval=s.tg_send_interval_sec,
+                               max_retry_after=s.tg_max_retry_after)
     api.configure(tg_client)
     try:
         # idempotent; refreshes the Menu button (opens the Mini App when MINIAPP_URL is set)
@@ -65,6 +66,13 @@ async def lifespan(_: FastAPI):
                                web_app_label=messages.MENU_BUTTON)
     except Exception:
         log.exception("could not register bot commands")  # never block startup on this
+
+    # Bulk jobs: durable state (Neon via DATABASE_URL, else memory). Load running jobs before the
+    # dispatcher starts, so it continues them from their current batch.
+    batches.configure(jobstore.from_url(s.database_url))
+    resumed = batches.resume()
+    if resumed:
+        log.info("bulk jobs resumed after restart", extra={"code": f"n={resumed}"})
 
     workers = WorkerPool(tg_client, s.worker_concurrency)
     workers.start()

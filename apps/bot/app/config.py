@@ -49,14 +49,25 @@ class Settings(BaseSettings):
     max_duration_sec: int = 0
 
     # Mini App "TikTok profile" tab (app/profiles.py). "All" lists at most PROFILE_MAX_VIDEOS.
-    profile_max_videos: int = 200
-    # Most videos one "Send" may pick (also capped by PROFILE_MAX_VIDEOS): "Select all" sends the
-    # whole listing. They are not queued at once: see PROFILE_BATCH_SIZE.
-    profile_max_send: int = 200
-    # Batch queue (app/batches.py): videos released to the workers per wave. The next wave starts
-    # only when every video of the current one has finished.
-    profile_batch_size: int = 10
-    # A listing is one-time: dropped on send/discard, otherwise forgotten after this many minutes.
+    profile_max_videos: int = 500
+    # Most videos one bulk job may hold (also capped by PROFILE_MAX_VIDEOS). "Select all" picks the
+    # whole listing. They are not queued at once: see BATCH_SIZE / BATCH_CONCURRENCY.
+    profile_max_send: int = 500
+    # Bulk job queue (app/batches.py): the selection is split into batches of BATCH_SIZE videos.
+    # Batch N+1 starts only when every video of batch N is final. Inside a batch at most
+    # BATCH_CONCURRENCY videos are in the worker queue at once (real parallelism is also capped by
+    # WORKER_CONCURRENCY, which bounds RAM and temp disk).
+    batch_size: int = 10
+    batch_concurrency: int = 2
+    # Edit the bulk progress message at most this often (seconds); batch boundaries always edit.
+    bulk_progress_edit_sec: int = 5
+    # Durable bulk-job state (app/jobstore.py), e.g. a Neon Postgres URL. Empty = memory only:
+    # a restart then forgets running bulk jobs.
+    database_url: str = ""
+    # Telegram send throttle: minimum seconds between messages/files to the same chat, and the
+    # longest 429 retry_after the client waits out itself (longer ones fail the call).
+    tg_send_interval_sec: float = 1.0
+    tg_max_retry_after: int = 60
     profile_scan_ttl_min: int = 15
     profile_scan_rate_per_minute: int = 3
     profile_scan_attempts: int = 2
