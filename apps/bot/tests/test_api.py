@@ -59,8 +59,8 @@ def env(monkeypatch):
     monkeypatch.setattr(store, "is_banned", lambda uid: uid in state["banned"])
     monkeypatch.setattr(store, "create_request", create_request)
     monkeypatch.setattr(store, "get_request", get_request)
-    monkeypatch.setattr(store, "recent_requests",
-                        lambda uid, limit=20: [r for r in state["rows"].values() if r["uid"] == uid][:limit])
+    monkeypatch.setattr(store, "recent_requests", lambda uid, limit=20, exclude_source=None: [
+        r for r in state["rows"].values() if r["uid"] == uid and r["source"] != exclude_source][:limit])
     monkeypatch.setattr(store, "rate_limit_hit", lambda uid, m, d: (True, 0) if state["rate_ok"] else (False, 42))
     monkeypatch.setattr(store, "usage_today", lambda uid: 3)
     monkeypatch.setattr(store, "cache_get", lambda h, fmt: state["cache"].get(fmt))

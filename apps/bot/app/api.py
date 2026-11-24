@@ -225,9 +225,8 @@ class DownloadIn(BaseModel):
 def _active_job(user_id: int) -> dict | None:
     """The user's running single download. Bulk-job videos (source "profile") do not count: a
     500-video job must not block single downloads for hours."""
-    for row in store.recent_requests(user_id, limit=20):
-        if row.get("source") == "profile":
-            continue
+    # Filtered in the store, before the limit: hundreds of newer bulk rows can't hide a running one.
+    for row in store.recent_requests(user_id, limit=5, exclude_source="profile"):
         view = _job_view(row)
         if view["status"] not in FINAL_STAGES:
             return view
@@ -382,11 +381,17 @@ def send_profile_videos(scan_id: str, body: SendIn, user: dict = Depends(current
     running = batches.active_for(user_id)
     if running:
         raise _fail(409, "E-BUSY", id=running)
+    # Claim the one-time listing before anything else: of two concurrent sends (double tap, a
+    # retried request) only one gets it, so the user can never end up with two jobs. A send that is
+    # refused below puts it back, so the user can fix the problem and send again.
+    if not store.drop_scan(user_id, scan_id):
+        raise _fail(410, "E-SCANGONE")
 
     _remember(user)
     s = get_settings()
     allowed, remaining = store.reserve_daily(user_id, len(picked), s.daily_download_limit)
     if not allowed:
+        store.restore_scan(user_id, scan)
         if remaining <= 0:
             now = int(datetime.now(timezone.utc).timestamp())
             raise _fail(429, "E-RATELIMIT", retry_after=86400 - (now % 86400))
@@ -399,10 +404,10 @@ def send_profile_videos(scan_id: str, body: SendIn, user: dict = Depends(current
         msg = tg.send_message(user_id, text, reply_markup=batches.cancel_keyboard(job_id))
     except TelegramError:
         store.release_daily(user_id, len(picked))
+        store.restore_scan(user_id, scan)
         raise _fail(409, "E-NOCHAT")
 
     batches.create(job_id, user_id, scan["username"], picked, msg["message_id"])
-    store.drop_scan(user_id, scan_id)   # one-time listing: gone once the videos are on their way
     log.info("bulk job created", extra={"user_id": user_id, "platform": "tiktok", "code": f"n={len(picked)}"})
     return batches.view(job_id, user_id, full=False)
 

@@ -88,8 +88,7 @@ def process(job: dict, tg: TelegramClient) -> None:
         _fail(job, exc.code, tg, extra, detail=str(exc))
 
     except TelegramError as exc:
-        # Telegram rejects oversized uploads with HTTP 413
-        if exc.code == 413 or "413" in str(exc) or "too" in str(exc).lower():
+        if _too_big(exc):
             _fail(job, "E-TOOBIG", tg, extra, detail=str(exc))
         elif _transient(exc) and _retry(job, tg, extra, "E-FAILED"):
             return
@@ -107,6 +106,16 @@ def process(job: dict, tg: TelegramClient) -> None:
     finally:
         if not keep_workdir:
             shutil.rmtree(workdir, ignore_errors=True)  # media is never kept (NFR-07)
+
+
+def _too_big(exc: TelegramError) -> bool:
+    """Telegram refused the upload for its size (HTTP 413 "Request Entity Too Large"). Matched on
+    the error code; the text is only a fallback when Telegram sent no JSON body (no code).
+    Never match a bare "too": a 429 says "Too Many Requests"."""
+    if exc.code is not None:
+        return exc.code == 413
+    text = str(exc).lower()
+    return "413" in text or "too large" in text
 
 
 def _transient(exc: TelegramError) -> bool:

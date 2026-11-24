@@ -93,3 +93,46 @@ def test_edit_message_can_set_or_drop_the_keyboard():
     tg.edit_message(1, 2, "t", reply_markup=kb)
     tg.edit_message(1, 2, "t")
     assert seen[0]["reply_markup"] == kb and "reply_markup" not in seen[1]
+
+
+def test_a_thread_can_cap_its_own_flood_waits():
+    import threading
+
+    def handler(request):
+        return httpx.Response(429, json={"ok": False, "error_code": 429, "description": "Too Many Requests",
+                                         "parameters": {"retry_after": 20}})
+
+    tg, sleeps = client(handler, max_retry_after=60)
+    result = {}
+
+    def poller_like():
+        tg.limit_waits_for_current_thread(3)
+        try:
+            tg.send_message(5, "hi")
+        except TelegramError as exc:
+            result["error"] = exc.retry_after
+
+    t = threading.Thread(target=poller_like)
+    t.start()
+    t.join()
+    assert result == {"error": 20} and sleeps == []      # failed fast on the capped thread
+    with pytest.raises(TelegramError):
+        tg.send_message(5, "hi")                           # other threads still wait it out
+    assert sleeps == [20.5, 20.5]
+
+
+def test_poller_caps_waits_on_its_thread():
+    from app.poller import POLLER_MAX_RETRY_AFTER, Poller
+
+    capped = []
+
+    class Tg:
+        def limit_waits_for_current_thread(self, n):
+            capped.append(n)
+
+        def delete_webhook(self):
+            p.stop()
+
+    p = Poller(Tg(), poll_timeout=1)
+    p.run()
+    assert capped == [POLLER_MAX_RETRY_AFTER]

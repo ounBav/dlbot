@@ -369,6 +369,47 @@ def test_send_without_a_started_chat_refunds_the_quota(client):
     assert batches.active_for(USER_ID) is None
 
 
+def test_concurrent_sends_of_one_listing_create_one_job(client):
+    """A double tap: the second send arrives while the first is still posting its progress message."""
+    from fastapi import HTTPException
+
+    c, tg, _ = client
+    data = scan(c).json()
+    ids = [data["videos"][0]["id"]]
+    user = {"id": USER_ID, "first_name": "Ann"}
+    second = {}
+    real_send = tg.send_message
+
+    def send_message(chat_id, text, reply_markup=None):
+        if not second:   # the second request runs exactly inside the first one
+            second["started"] = True
+            try:
+                api.send_profile_videos(data["scan_id"], api.SendIn(video_ids=ids), user=user, tg=tg)
+                second["code"] = "created"
+            except HTTPException as exc:
+                second["code"] = exc.detail["code"]
+        return real_send(chat_id, text, reply_markup)
+
+    tg.send_message = send_message
+    r = c.post(f"/api/tiktok/scan/{data['scan_id']}/send", json={"video_ids": ids})
+    assert r.status_code == 200
+    assert second["code"] == "E-SCANGONE"
+    assert len(tg.sent) == 1 and store.usage_today(USER_ID) == 1    # one job, one reservation
+
+
+def test_refused_send_puts_the_listing_back_with_its_expiry(client):
+    c, tg, _ = client
+    data = scan(c).json()
+    expires = store.get_scan(USER_ID)["expires_at"]
+    tg.fail_send = True
+    c.post(f"/api/tiktok/scan/{data['scan_id']}/send", json={"video_ids": [data["videos"][0]["id"]]})
+    again = store.get_scan(USER_ID)
+    assert again["id"] == data["scan_id"] and again["expires_at"] == expires
+    tg.fail_send = False
+    r = c.post(f"/api/tiktok/scan/{data['scan_id']}/send", json={"video_ids": [data["videos"][0]["id"]]})
+    assert r.status_code == 200 and store.get_scan(USER_ID) is None
+
+
 def test_discard_forgets_the_listing(client):
     c, _, _ = client
     scan(c)

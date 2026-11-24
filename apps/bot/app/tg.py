@@ -3,6 +3,8 @@
 Sends to a chat (messages, files, edits) are throttled: at most one per `min_interval` seconds per
 chat, so a bulk job never trips Telegram's flood control. If Telegram still answers 429, the call
 waits out `retry_after` (up to `max_retry_after`) and tries again, at most SEND_ATTEMPTS times.
+A thread that must stay responsive (the poller: every user's updates wait behind it) lowers that
+cap for itself with limit_waits_for_current_thread(); longer flood waits then fail fast there.
 """
 
 import os
@@ -33,6 +35,11 @@ class TelegramClient:
         self._sleep = sleep
         self._gate = threading.Lock()
         self._next_slot: dict[int, float] = {}   # chat_id -> monotonic time of its next free slot
+        self._local = threading.local()          # per-thread override of max_retry_after
+
+    def limit_waits_for_current_thread(self, max_retry_after: int) -> None:
+        """Cap 429 waits for calls made from the calling thread only (see module docstring)."""
+        self._local.max_retry_after = max_retry_after
 
     def _wait_turn(self, chat_id) -> None:
         """Reserve the chat's next send slot, then sleep until it. Threads queue up fairly."""
@@ -56,7 +63,8 @@ class TelegramClient:
                 return self._unwrap(post())
             except TelegramError as exc:
                 wait = exc.retry_after or 0
-                if exc.code != 429 or attempt == SEND_ATTEMPTS or not 0 < wait <= self.max_retry_after:
+                cap = getattr(self._local, "max_retry_after", self.max_retry_after)
+                if exc.code != 429 or attempt == SEND_ATTEMPTS or not 0 < wait <= cap:
                     raise
                 self._sleep(wait + 0.5)
 

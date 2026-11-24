@@ -24,6 +24,7 @@ ALLOWED_UPDATES = ["message", "callback_query"]
 MAX_BACKOFF = 60.0
 # If the loop itself crashes (a bug, not a Telegram/network error), restart it after these delays.
 RESTART_DELAYS = (5.0, 10.0, 30.0, 60.0)
+POLLER_MAX_RETRY_AFTER = 3   # seconds of 429 wait the poller thread accepts per reply
 HEALTHY_RUN_SEC = 300.0     # a run that lasted this long resets the restart backoff
 
 
@@ -80,6 +81,11 @@ class Poller:
 
     def run(self) -> None:
         log.info("polling started", extra={"code": f"timeout={self.poll_timeout}"})
+        # Replies sent from this thread must never wait out a long flood limit: every user's updates
+        # queue behind it (NFR-01). Workers and the bulk dispatcher keep the full TG_MAX_RETRY_AFTER.
+        limit = getattr(self.tg, "limit_waits_for_current_thread", None)
+        if limit is not None:
+            limit(POLLER_MAX_RETRY_AFTER)
         while not self._stop.is_set() and not self._delete_webhook():
             pass
         while not self._stop.is_set():

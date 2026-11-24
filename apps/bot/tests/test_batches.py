@@ -262,6 +262,19 @@ def test_single_downloads_are_not_blocked_by_a_running_bulk_job(env, monkeypatch
     assert r.status_code == 200, r.text
 
 
+def test_a_running_single_download_is_still_found_behind_many_bulk_videos(env, monkeypatch):
+    c, tg, data = env(25)
+    monkeypatch.setattr(store, "rate_limit_hit", lambda *a: (True, 0))
+    body = {"url": "https://www.tiktok.com/@abc/video/7000000000000000099", "format": "video",
+            "delivery": "device"}
+    first = c.post("/api/downloads", json=body).json()["id"]
+    for i in range(30):   # 30 bulk videos queued after it (newer rows in the request log)
+        store.create_request(USER_ID, f"https://www.tiktok.com/@abc/video/{i}", "tiktok", "video",
+                             source="profile")
+    r = c.post("/api/downloads", json=body)
+    assert r.status_code == 409 and r.json()["detail"] == {"code": "E-BUSY", "id": first}
+
+
 # --------------------------------------------------------------------------- restart
 
 def test_restart_mid_job_resumes_from_the_unfinished_batch(env):
@@ -441,7 +454,8 @@ def test_telegram_413_also_triggers_the_fallback(bulk_job, monkeypatch):
 
 def test_flood_control_left_over_is_retried(bulk_job, monkeypatch):
     job, tg = bulk_job
-    monkeypatch.setattr(worker, "download", fake_download(["ok", "ok"], []))
+    seen = []
+    monkeypatch.setattr(worker, "download", fake_download(["ok", "ok"], seen))
     calls = []
 
     def send_file(chat_id, fmt, path, caption):
@@ -454,6 +468,17 @@ def test_flood_control_left_over_is_retried(bulk_job, monkeypatch):
     worker.process(job, tg)
     run_worker(tg)
     assert len(calls) == 2 and item(job)["status"] == "done"
+    assert [q for q, _ in seen] == [None, None]   # a plain retry, not the "too big" quality fallback
+
+
+@pytest.mark.parametrize("exc,too_big", [
+    (TelegramError("Request Entity Too Large", code=413), True),
+    (TelegramError("HTTP 413"), True),                                    # no JSON body, no code
+    (TelegramError("Too Many Requests: retry after 9", code=429, retry_after=9), False),
+    (TelegramError("Bad Request: too many buttons", code=400), False),
+])
+def test_only_a_real_413_counts_as_too_big(exc, too_big):
+    assert worker._too_big(exc) is too_big
 
 
 def test_each_file_is_deleted_right_after_it_is_sent(bulk_job, monkeypatch):
