@@ -10,7 +10,7 @@ See `CLAUDE.md` for architecture, conventions and the build plan.
 
 ```bash
 cp apps/bot/.env.example apps/bot/.env   # fill in BOT_TOKEN, ADMIN_IDS
-docker compose up --build               # bot (polling + workers, /health on :8000), Mini App :5173
+docker compose up --build               # bot (polling + workers, /health on :8000)
 ```
 
 The bot uses **long polling** (`getUpdates`): no webhook, no public URL and no ngrok. Message it in Telegram as

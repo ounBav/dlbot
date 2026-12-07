@@ -1,6 +1,6 @@
 # Local development: the same image as production.
 #   bot      Telegram long polling + in-process download workers + /health and Mini App /api on :8000
-#   miniapp  static Mini App files on :5173
+# The Mini App itself lives in the separate mini_app repo (`npm run dev` there, its own :5173).
 # No webhook, no tunnel: the bot pulls updates from Telegram (getUpdates), so it works behind NAT.
 # Only ONE process may poll per bot token: running this with the production BOT_TOKEN while Render
 # runs makes both get 409 Conflict. Use a separate dev bot token locally.
@@ -23,11 +23,3 @@ services:
       timeout: 5s
       retries: 3
       start_period: 5s
-
-  # Mini App static files on :5173 (live-mounted, no build). config.js points at http://localhost:8000.
-  # Telegram only opens HTTPS Mini Apps: tunnel this port (ngrok) and set MINIAPP_URL + CORS_ORIGINS.
-  miniapp:
-    image: python:3.12-alpine
-    command: python -m http.server 5173 --directory /srv
-    volumes: ["./apps/miniapp:/srv:ro"]
-    ports: ["5173:5173"]

@@ -5,10 +5,12 @@
 | Service | Type | What it does |
 |---|---|---|
 | bot (`bot-webhook` in `render.yaml`, or your existing Docker web service) | Web service, Docker, **1 instance** | Telegram long polling + download workers + `/health` + Mini App `/api` |
-| `bot-miniapp` | Static site | Mini App files (optional) |
 
 There is **no** Postgres, Redis, background worker, webhook or ngrok. State is in memory, so a deploy or
 restart clears the queue, bans, stats and the "instant resend" cache. That is expected.
+
+The Mini App itself is a separate project (the `mini_app` repo) with its own Render/Vercel deploy;
+this service only needs `MINIAPP_URL` pointing at wherever it's hosted.
 
 ```text
 git push main ──▶ GitHub Actions: compileall + pytest + docker build   (checks only)
@@ -38,16 +40,13 @@ git push main ──▶ GitHub Actions: compileall + pytest + docker build   (ch
 | `BOT_TOKEN` | yes | from @BotFather |
 | `ADMIN_IDS` | recommended | `123456789,987654321` |
 | `TERMS_URL` | optional | `https://example.com/terms` |
-| `MINIAPP_URL` | optional | `https://bot-miniapp.onrender.com/` (enables the Mini App button) |
+| `MINIAPP_URL` | optional | the Mini App's own deployed URL, e.g. `https://dlbot-mini-app.onrender.com/` (enables the Mini App button) |
 | `POLL_TIMEOUT` | no | `25` |
 | `MAX_UPLOAD_MB`, `RATE_PER_MINUTE`, `RATE_PER_DAY` | no | `50`, `5`, `30` |
 | `WORKER_CONCURRENCY`, `MAX_JOB_ATTEMPTS`, `TEMP_DIR` | no | `2`, `3`, `tmp` |
 | `FILE_TTL_MIN` | no | `15`: Mini App "Save to device" links expire and the file is deleted after this |
 | `INFO_RATE_PER_MINUTE` | no | `20`: Mini App link previews per user per minute |
 | `MAX_DURATION_SEC` | no | `0` = no limit (open question Q4) |
-
-`bot-miniapp` (static site): `API_BASE_URL` (required, the bot service URL) and `BOT_USERNAME`
-(optional, without `@`; powers the "Open in Telegram" button when the page is opened in a browser).
 
 Memory: "Save to device" files live on the instance disk under `TEMP_DIR` for up to `FILE_TTL_MIN`.
 With `MAX_UPLOAD_MB=50` and `WORKER_CONCURRENCY=2` that stays small; keep both as they are on a 512 MB plan.
@@ -68,7 +67,7 @@ Delete leftovers from the old setup; they are ignored but confusing: `DATABASE_U
 ## Deploy: new Blueprint
 
 **New → Blueprint** → select the repo → Render reads `render.yaml` → fill `BOT_TOKEN`, `ADMIN_IDS`,
-`TERMS_URL`, `MINIAPP_URL` and (for `bot-miniapp`) `API_BASE_URL` = the bot service URL. Then step 4 above.
+`TERMS_URL`, `MINIAPP_URL`. Then step 4 above. (Deploy the Mini App separately from the `mini_app` repo.)
 
 ## Verify (2 minutes)
 
@@ -86,11 +85,10 @@ The bot sets the chat **Menu button** to the Mini App on every start when `MINIA
 BotFather step is required for that. Optional extras:
 
 1. @BotFather → `/mybots` → your bot → **Bot Settings → Configure Mini App → Enable Mini App** →
-   enter `MINIAPP_URL` (e.g. `https://bot-miniapp.onrender.com/`). This adds the **Open** button on
-   the bot's profile.
+   enter `MINIAPP_URL` (the Mini App's deployed URL). This adds the **Open** button on the bot's profile.
 2. For a shareable `t.me/<bot>/<app>` link: `/newapp` → choose the bot → title, description, a
    640×360 image → URL = `MINIAPP_URL` → short name (e.g. `download`).
-3. Set `BOT_USERNAME` on `bot-miniapp` so the page shows "Open in Telegram" when opened in a browser.
+3. Set `VITE_BOT_USERNAME` in the `mini_app` deploy so the page shows "Open in Telegram" when opened in a browser.
 
 ## Mini App: manual test checklist
 

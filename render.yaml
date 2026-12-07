@@ -1,4 +1,5 @@
-# Render Blueprint: ONE web service (Telegram long polling + in-process download workers) + the Mini App site.
+# Render Blueprint: ONE web service (Telegram long polling + in-process download workers).
+# The Mini App is deployed separately (see the mini_app repo's own render.yaml).
 #
 # No Postgres, no Redis: state is an in-memory singleton (apps/bot/app/store.py), so the bot
 # service must run as a single instance with a single process. A redeploy/restart clears the
@@ -27,7 +28,7 @@ services:
         sync: false
       - key: TERMS_URL
         sync: false
-      # Public URL of the bot-miniapp static site (e.g. https://bot-miniapp.onrender.com/).
+      # Public URL of the Mini App site (the mini_app repo's own Render/Vercel deploy).
       # Enables the Mini App menu button and is added to the API's CORS allow-list.
       - key: MINIAPP_URL
         sync: false
@@ -58,36 +59,3 @@ services:
       # 0 = no length limit (CLAUDE.md open question Q4).
       - key: MAX_DURATION_SEC
         value: "0"
-
-  # Telegram Mini App: static files from apps/miniapp, no dependencies. Render builds it (a copy
-  # plus one generated config.js) and redeploys only when apps/miniapp changes.
-  - type: web
-    name: bot-miniapp
-    runtime: static
-    rootDir: apps/miniapp
-    buildCommand: >-
-      rm -rf dist && mkdir dist && cp -r index.html styles.css src dist/ &&
-      printf 'window.MINIAPP_CONFIG = { apiBase: "%s", botUsername: "%s" };\n' "${API_BASE_URL%/}" "${BOT_USERNAME}" > dist/config.js
-    staticPublishPath: dist
-    buildFilter:
-      paths: ["apps/miniapp/**"]
-      ignoredPaths: ["apps/miniapp/tests/**", "apps/miniapp/**/*.md"]
-    headers:
-      # Files are not content-hashed: always revalidate so users get the new version after a deploy.
-      - path: /*
-        name: Cache-Control
-        value: no-cache
-      - path: /*
-        name: X-Content-Type-Options
-        value: nosniff
-      - path: /*
-        name: Referrer-Policy
-        value: no-referrer
-      # No X-Frame-Options: Telegram Web (web.telegram.org) shows Mini Apps in an iframe.
-    envVars:
-      # Public URL of bot-webhook, e.g. https://bot-webhook.onrender.com .
-      - key: API_BASE_URL
-        sync: false
-      # Bot username without @ (optional): "Open in Telegram" button when the page is opened in a browser.
-      - key: BOT_USERNAME
-        sync: false

@@ -1,7 +1,7 @@
 # CI. Render itself builds the root Dockerfile and deploys on every push to main (render.yaml).
-#   test         -> compileall + pytest
-#   test-miniapp -> Mini App checks
-#   docker       -> the production image still builds
+#   test   -> compileall + pytest
+#   docker -> the production image still builds
+# The Mini App lives in the separate mini_app repo and has its own CI.
 name: deploy
 
 on:
@@ -31,20 +31,6 @@ jobs:
       - run: pip install -r requirements-dev.txt
       - run: python -m compileall -q app scripts tests
       - run: pytest -q
-
-  # The Mini App is static files deployed by Render (service bot-miniapp); CI only tests it.
-  test-miniapp:
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: apps/miniapp
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-      - run: npm run check
-      - run: npm test
 
   # Smoke-build the production image so a broken Dockerfile fails CI, not the Render deploy.
   docker:

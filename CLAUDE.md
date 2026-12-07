@@ -69,7 +69,9 @@ Paths above are relative to `apps/bot/`. The repo is a monorepo:
 | Path | What |
 |---|---|
 | `apps/bot/` | Python bot: long polling + in-process workers (one Docker image, one process) |
-| `apps/miniapp/` | Telegram Mini App: static HTML/CSS/ES modules, no build, no deps. See its README. Copy lives in `src/strings.js`. Tests: `npm test` (Node 20+). Hosted as the Render static site `bot-miniapp`. |
+
+The Telegram Mini App itself lives in the separate `mini_app` repo (Vue 3 + Vite + Tailwind), which
+consumes this API. It has its own README, tests and Render/Vercel deploy config.
 
 Mini App job stages (store progress `job:<db_id>`, then the request log): `queued → downloading → (retrying) → (processing) → uploading → done | failed | cancelled` (device delivery skips `uploading`; `done` then carries the file link while it is valid). The API reports `expired` when a job is not final, its progress hash is gone, and it is older than `REQUEST_TTL`.
 
@@ -145,11 +147,11 @@ pip install -r requirements-dev.txt
 # quality gate (run before every commit; from apps/bot)
 python -m compileall -q app scripts tests
 pytest -q
-# Mini App (from apps/miniapp)
-npm run check && npm test
 
-# local stack: bot (polling + workers, :8000 /health) and Mini App :5173. Use a dev bot token.
+# local stack: bot (polling + workers, :8000 /health). Use a dev bot token.
 cp apps/bot/.env.example apps/bot/.env && docker compose up --build
+
+# Mini App: separate mini_app repo (npm run check && npm test there)
 
 # run without docker (needs ffmpeg). One process runs polling + workers.
 uvicorn app.main:app --port 8000
@@ -163,7 +165,7 @@ Each phase ends with a verification gate. Do not start the next phase until the 
 ### Phase 1 — Verify the scaffold
 - [ ] Create a venv, install `requirements-dev.txt`.
 - [ ] `pytest -q` passes (URL, downloader classification, messages).
-- [ ] `docker compose up --build` starts the bot (polling + workers) and the Mini App. `curl localhost:8000/health` returns `{"status":"ok"}`.
+- [ ] `docker compose up --build` starts the bot (polling + workers). `curl localhost:8000/health` returns `{"status":"ok"}`.
 - **Gate:** all three succeed. Report any failure with the exact error before changing code.
 
 ### Phase 2 — Unit tests for core logic
