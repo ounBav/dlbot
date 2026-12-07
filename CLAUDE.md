@@ -2,7 +2,7 @@
 
 Telegram bot: user sends a public TikTok, YouTube or Facebook link → bot offers 🎬 Video / 🎵 Audio → bot downloads with yt-dlp and sends the file back. No media is stored after delivery.
 Mini App: same pipeline, plus preview, quality pick and "Save to device": the finished file is served from `/api/files/<token>` (random 32-byte token) for `FILE_TTL_MIN` (15 min), then deleted (owner decision, 2026-11-22).
-Mini App "TikTok profile" tab: enter `@username`, list the last 10/50/100/all (cap `PROFILE_MAX_VIDEOS`) public videos with yt-dlp flat extraction (no download), pick up to `PROFILE_MAX_SEND`, and the bot sends them to the chat. The listing is one-time, in memory only: dropped on send, new search, Back, app close (`pagehide` → discard), after `PROFILE_SCAN_TTL_MIN`, or on restart (owner decision, 2026-11-22; this is the one approved exception to "no playlists/channels").
+Mini App "TikTok profile" tab: enter `@username`, list the last 10/50/100/all (cap `PROFILE_MAX_VIDEOS`, default 500) public videos with yt-dlp flat extraction (no download), pick videos (or **Select all**: every listed video, up to `PROFILE_MAX_SEND`, default 500), and the bot sends them to the chat. The selection becomes one **bulk job** (`app/batches.py`) split into batches of `BATCH_SIZE` (default 10), processed in order: batch N+1 starts only when every video of batch N is final; inside a batch at most `BATCH_CONCURRENCY` (default 2) videos are queued at once. One edited progress message in the chat ("Batch 7/50 · 63/500 done · 2 failed", with a 🛑 Cancel button) and one final report of the links not sent. Failed videos retry up to `MAX_JOB_ATTEMPTS`; files over `MAX_UPLOAD_MB` fall back 720→480→360p, then are listed as links. One running job per user (`E-BUSY` with its id); cancel drops pending videos and refunds their quota. Bulk-job state (job id, video list, current batch index, per-video status) is written to Postgres (Neon free tier, `DATABASE_URL`, `app/jobstore.py`) so a restart resumes the job from its unfinished batch (owner decision, 2026-11-24: the only durable state; everything else stays in memory). The listing itself is one-time, in memory only: dropped on send, new search, Back, app close (`pagehide` → discard), after `PROFILE_SCAN_TTL_MIN`, or on restart (owner decision, 2026-11-22; this is the one approved exception to "no playlists/channels").
 
 This file is the source of truth for Claude Code. Read it fully before changing code.
 
@@ -22,7 +22,8 @@ This file is the source of truth for Claude Code. Read it fully before changing 
 | Updates | Telegram long polling (`app/poller.py`, `getUpdates`) | Thread in the web process. No webhook, no public URL, no tunnel (owner decision, 2026-11-22). One poller per bot token. |
 | HTTP | FastAPI + uvicorn | Render **web service**, single instance, single process (`--workers 1`). Serves `/health` and the Mini App `/api` only. |
 | Worker | Threads inside the web process (`app/worker.py` `WorkerPool`) | Started/stopped by the FastAPI lifespan. `WORKER_CONCURRENCY` threads. |
-| Queue / cache / rate limit / users / request log | In-memory singleton (`app/store.py` `MemoryStore`) | No Postgres, no Redis (owner decision, 2026-11-22). Everything resets on restart/redeploy. Never scale the service beyond 1 instance/process. |
+| Queue / cache / rate limit / users / request log | In-memory singleton (`app/store.py` `MemoryStore`) | No Redis (owner decision, 2026-11-22). Everything resets on restart/redeploy. Never scale the service beyond 1 instance/process. |
+| Bulk-job state only | Neon Postgres (`DATABASE_URL`, `app/jobstore.py`, psycopg 3) | Owner decision, 2026-11-24. Tables `bulk_jobs`, `bulk_items`, created on startup; finished jobs deleted after 24 h. Empty `DATABASE_URL` = memory fallback (tests, local dev). |
 | Download | yt-dlp + ffmpeg | Called as a Python library. Never via `shell=True` or a shell string. |
 | Telegram | Bot API over HTTPS (`httpx`) | `getUpdates` long polling (`POLL_TIMEOUT`, default 25 s). Private chats only in v1. |
 | Hosting | Render (Blueprint in `render.yaml`) | Docker runtime, one bot service + the Mini App static site. |
@@ -53,7 +54,7 @@ queue ──get──▶ WorkerPool threads (app/worker.py, same process)
 | `app/handlers.py` | Routes messages, commands, inline callbacks. Builds jobs. No downloading. |
 | `app/worker.py` | `WorkerPool` threads: job loop, retries, cancel checks, status edits, temp cleanup |
 | `app/downloader.py` | yt-dlp wrapper, `DownloadError` codes, `classify_error` |
-| `app/tg.py` | Telegram HTTP client; `TelegramError` on any `ok: false` |
+| `app/tg.py` | Telegram HTTP client; `TelegramError` on any `ok: false`; per-chat send throttle (`TG_SEND_INTERVAL_SEC`) and 429 `retry_after` waits (≤ `TG_MAX_RETRY_AFTER`) |
 | `app/store.py` | All state: in-memory `MemoryStore` singleton (queue, pending requests, cache, rate limit, cancel, users/bans, request log, stats) |
 | `app/messages.py` | **All user-facing text.** Never hard-code user strings elsewhere. |
 | `app/url_utils.py` | URL extraction, host allow-list, `url_hash` |
@@ -61,6 +62,8 @@ queue ──get──▶ WorkerPool threads (app/worker.py, same process)
 | `app/log.py` | JSON logging. Pass `extra={"req_id", "user_id", "platform", "code"}`. |
 | `app/api.py` | Mini App HTTP API under `/api` (me, info preview, create/list/get/cancel downloads, `files/<token>`). Read-only on polls. |
 | `app/profiles.py` | TikTok profile listing (flat yt-dlp, `tiktok:user`): username parsing, URL built server-side (SSRF), error codes. Needs `curl-cffi`. |
+| `app/batches.py` | TikTok profile bulk jobs: batches of `BATCH_SIZE` in order, `BATCH_CONCURRENCY` per batch; `tick()` run by the dispatcher thread; `item_final()` called by the worker; progress message edits + final report; cancel; `resume()` on startup; view for `/api/tiktok/batches/*` |
+| `app/jobstore.py` | Durable bulk-job state: `PostgresJobStore` (Neon) or `MemoryJobStore`; write-through, best effort |
 | `app/jobs.py` | `submit()`: cache hit or enqueue. Shared by chat callbacks and the Mini App API. |
 | `app/webapp_auth.py` | Validates Mini App `initData` (HMAC with the bot token, `auth_date` max age) |
 
@@ -71,13 +74,14 @@ Paths above are relative to `apps/bot/`. The repo is a monorepo:
 | `apps/bot/` | Python bot: long polling + in-process workers (one Docker image, one process) |
 
 The Telegram Mini App itself lives in the separate `mini_app` repo (Vue 3 + Vite + Tailwind), which
-consumes this API. It has its own README, tests and Render/Vercel deploy config.
+consumes this API, including the bulk-job endpoints under `/api/tiktok/batches/*`. It has its own
+README, tests and Render/Vercel deploy config.
 
 Mini App job stages (store progress `job:<db_id>`, then the request log): `queued → downloading → (retrying) → (processing) → uploading → done | failed | cancelled` (device delivery skips `uploading`; `done` then carries the file link while it is valid). The API reports `expired` when a job is not final, its progress hash is gone, and it is older than `REQUEST_TTL`.
 
 ### Callback protocol
 
-`callback_data` is `dl|<v|a>|<token>` (≤64 bytes). The **token** keys a store entry `req:<token>` holding `{url, platform, user_id}` for 1 hour. Never put a URL directly in callback data.
+`callback_data` is `dl|<v|a>|<token>` (≤64 bytes), or `bk|x|<bulk job id>` for the Cancel button of a bulk progress message. The **token** keys a store entry `req:<token>` holding `{url, platform, user_id}` for 1 hour. Never put a URL directly in callback data.
 
 ### Job payload (in-memory `queue.Queue` in `store`)
 
@@ -109,7 +113,7 @@ Reference IDs from the system analysis. Implement and test each.
 | FR-04 | TikTok no-watermark when the extractor exposes it; otherwise say so | **TODO** (see Phase 3) |
 | FR-05 | Reject invalid/unsupported links clearly | Done |
 | FR-06 | Progress states queued → downloading → uploading | Done (message edits) |
-| FR-07 | Rate limit 5/min, 30/day, configurable | Done (`store.rate_limit_hit`, tested) |
+| FR-07 | Rate limit 5/min; daily cap `DAILY_DOWNLOAD_LIMIT` (0 = unlimited, the default since 2026-11-24) | Done (`store.rate_limit_hit`, tested) |
 | FR-08 | Refuse files over limit, suggest audio | Done |
 | FR-09 | Instant resend via cached `file_id` | Done (in memory; lost on restart) |
 | FR-10 | Log each request | Done (in-memory request log, last 5000, lost on restart) + JSON logs |

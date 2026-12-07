@@ -36,7 +36,7 @@ class FakeTg:
 @pytest.fixture
 def env(monkeypatch):
     store.reset()   # file tokens and the preview limiter use the real in-memory store
-    settings = Settings(_env_file=None, bot_token=TOKEN, rate_per_minute=5, rate_per_day=30,
+    settings = Settings(_env_file=None, bot_token=TOKEN, rate_per_minute=5, daily_download_limit=30,
                         miniapp_url="", cors_origins="")
     monkeypatch.setattr(api, "get_settings", lambda: settings)
 
@@ -59,8 +59,8 @@ def env(monkeypatch):
     monkeypatch.setattr(store, "is_banned", lambda uid: uid in state["banned"])
     monkeypatch.setattr(store, "create_request", create_request)
     monkeypatch.setattr(store, "get_request", get_request)
-    monkeypatch.setattr(store, "recent_requests",
-                        lambda uid, limit=20: [r for r in state["rows"].values() if r["uid"] == uid][:limit])
+    monkeypatch.setattr(store, "recent_requests", lambda uid, limit=20, exclude_source=None: [
+        r for r in state["rows"].values() if r["uid"] == uid and r["source"] != exclude_source][:limit])
     monkeypatch.setattr(store, "rate_limit_hit", lambda uid, m, d: (True, 0) if state["rate_ok"] else (False, 42))
     monkeypatch.setattr(store, "usage_today", lambda uid: 3)
     monkeypatch.setattr(store, "cache_get", lambda h, fmt: state["cache"].get(fmt))
@@ -98,6 +98,12 @@ def test_me_returns_usage(env):
     body = client.get("/api/me").json()
     assert body["user"]["id"] == USER_ID
     assert body["usage_today"] == 3 and body["limit_per_day"] == 30
+
+
+def test_me_reports_no_daily_limit_as_null(env, monkeypatch):
+    client, _, _ = env
+    monkeypatch.setattr(api, "get_settings", lambda: Settings(_env_file=None, bot_token=TOKEN))
+    assert client.get("/api/me").json()["limit_per_day"] is None   # DAILY_DOWNLOAD_LIMIT=0 default
 
 
 def test_banned_user_gets_403(env):

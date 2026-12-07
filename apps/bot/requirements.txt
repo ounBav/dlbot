@@ -9,3 +9,6 @@ yt-dlp==2026.10.26
 # Browser impersonation for yt-dlp. Required by the Mini App TikTok profile listing (app/profiles.py):
 # TikTok refuses the profile page without it. Same pin as yt-dlp's own "pin-curl-cffi" extra.
 curl-cffi==0.17.0
+# Postgres driver for durable bulk-job state (app/jobstore.py, Neon via DATABASE_URL).
+# The binary extra bundles libpq, so the Docker image needs no system packages.
+psycopg[binary]==3.3.9

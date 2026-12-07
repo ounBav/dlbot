@@ -33,7 +33,7 @@ _VIDEO_ID = re.compile(r"^\d{5,25}$")
 _THUMB_PREFERENCE = ("cover", "originCover", "thumbnail")
 
 PROFILE_LIMITS = (10, 50, 100)
-SCAN_TIMEOUT = 90
+SCAN_TIMEOUT = 150   # 500 videos is ~15 pages of TikTok's API (the Mini App waits 160 s)
 RETRY_DELAY = 2.0
 
 

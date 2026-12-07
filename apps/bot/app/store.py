@@ -205,6 +205,18 @@ class MemoryStore:
             del self._scans[user_id]
             return True
 
+    def restore_scan(self, user_id: int, scan: dict) -> bool:
+        """Put back a scan taken by drop_scan (a send that was refused), with its original expiry.
+        No-op if the user already has another scan or it expired meanwhile."""
+        with self._lock:
+            now = self._now()
+            current = self._scans.get(user_id)
+            expires = scan.get("expires_at") or 0
+            if (current is not None and current[0] > now) or expires <= now:
+                return False
+            self._scans[user_id] = (expires, {k: v for k, v in scan.items() if k != "expires_at"})
+            return True
+
     def scan_count(self) -> int:
         with self._lock:
             return len(self._scans)
@@ -277,9 +289,10 @@ class MemoryStore:
             row = self._requests.get(rid)
             return _public_row(row) if row and row["telegram_id"] == telegram_id else None
 
-    def recent_requests(self, telegram_id: int, limit: int) -> list[dict]:
+    def recent_requests(self, telegram_id: int, limit: int, exclude_source: str | None = None) -> list[dict]:
         with self._lock:
-            rows = [r for r in reversed(self._requests.values()) if r["telegram_id"] == telegram_id]
+            rows = [r for r in reversed(self._requests.values())
+                    if r["telegram_id"] == telegram_id and r["source"] != exclude_source]
             return [_public_row(r) for r in rows[:limit]]
 
     def stats(self) -> dict:
@@ -294,7 +307,8 @@ class MemoryStore:
         }
 
 
-_PUBLIC_FIELDS = ("id", "url", "platform", "format", "status", "error_code", "title", "file_size", "created_at")
+_PUBLIC_FIELDS = ("id", "url", "platform", "format", "source", "status", "error_code", "title", "file_size",
+                  "created_at")
 
 
 def _public_row(row: dict) -> dict:
@@ -389,7 +403,8 @@ def _keys(user_id: int, now: int) -> tuple[str, str]:
 
 
 def rate_limit_hit(user_id: int, per_minute: int, per_day: int) -> tuple[bool, int]:
-    """Count one request (fixed windows: minute and UTC day). Returns (allowed, retry_after_seconds)."""
+    """Count one request (fixed windows: minute and UTC day). Returns (allowed, retry_after_seconds).
+    per_day 0 = no daily cap (the day counter still runs for /status and stats)."""
     now = int(time.time())
     minute_key, day_key = _keys(user_id, now)
     s = get_store()
@@ -397,7 +412,7 @@ def rate_limit_hit(user_id: int, per_minute: int, per_day: int) -> tuple[bool, i
     day_count = s.kv_incr(day_key, 90000)
     if minute_count > per_minute:
         return False, 60 - (now % 60)
-    if day_count > per_day:
+    if per_day > 0 and day_count > per_day:
         return False, 86400 - (now % 86400)
     return True, 0
 
@@ -405,8 +420,11 @@ def rate_limit_hit(user_id: int, per_minute: int, per_day: int) -> tuple[bool, i
 def reserve_daily(user_id: int, n: int, per_day: int) -> tuple[bool, int]:
     """Count n downloads at once against today's quota, all or nothing (Mini App profile batch).
     Returns (allowed, remaining_today). The per-minute window does not apply to a batch: its size
-    is capped by PROFILE_MAX_SEND instead."""
+    is capped by PROFILE_MAX_SEND instead. per_day 0 = unlimited: always allowed, remaining is -1."""
     _, day_key = _keys(user_id, int(time.time()))
+    if per_day <= 0:
+        get_store().kv_add_within(day_key, n, 10**9, 90000)
+        return True, -1
     ok, used = get_store().kv_add_within(day_key, n, per_day, 90000)
     return ok, max(per_day - used, 0)
 
@@ -427,6 +445,10 @@ def get_scan(user_id: int) -> dict | None:
 
 def drop_scan(user_id: int, scan_id: str | None = None) -> bool:
     return get_store().drop_scan(user_id, scan_id)
+
+
+def restore_scan(user_id: int, scan: dict) -> bool:
+    return get_store().restore_scan(user_id, scan)
 
 
 def hit_window(key: str, limit: int, window: float) -> tuple[bool, int]:
@@ -492,8 +514,9 @@ def get_request(request_id: str, telegram_id: int) -> dict | None:
     return get_store().get_request(request_id, telegram_id)
 
 
-def recent_requests(telegram_id: int, limit: int = 20) -> list[dict]:
-    return get_store().recent_requests(telegram_id, limit)
+def recent_requests(telegram_id: int, limit: int = 20, exclude_source: str | None = None) -> list[dict]:
+    """Newest first. exclude_source drops one source (e.g. "profile" bulk videos) before the limit."""
+    return get_store().recent_requests(telegram_id, limit, exclude_source)
 
 
 def stats() -> dict:

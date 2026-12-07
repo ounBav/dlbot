@@ -5,6 +5,11 @@ an in-memory singleton (app/store.py) that only this process can see.
 Each job downloads into its own folder under TEMP_DIR; the folder is removed in `finally`.
 Exception: Mini App "save to device" jobs hand the folder to a short-lived download link
 (store.put_file); the janitor thread deletes it when the link expires (FILE_TTL_MIN).
+
+Bulk-job videos (job["bulk_id"], app/batches.py) report their final state with batches.item_final
+and never message the chat themselves: the job keeps one progress message and sends one report of
+the links that were not sent. A bulk video over MAX_UPLOAD_MB is retried at the next lower quality
+(720 → 480 → 360) before it counts as "too big".
 """
 
 import logging
@@ -16,9 +21,11 @@ import tempfile
 import threading
 import time
 
-from . import messages, store
+import httpx
+
+from . import batches, messages, store
 from .config import get_settings
-from .downloader import DownloadError, download
+from .downloader import QUALITY_LADDER, DownloadError, download
 from .jobs import cache_key
 from .tg import TelegramClient, TelegramError
 from .url_utils import PLATFORM_LABELS, url_hash
@@ -69,26 +76,28 @@ def process(job: dict, tg: TelegramClient) -> None:
                           duration_ms=int((time.monotonic() - started) * 1000))
         _progress(db_id, stage="done")
         _edit(tg, job, messages.DONE, safe=False)
+        _bulk_final(job, "done")
         log.info("job done", extra=extra)
 
     except DownloadError as exc:
         if exc.code == "E-CANCELLED":
             _finish_cancelled(job, tg)
             return
-        if exc.code == "E-FAILED" and job.get("attempt", 1) < s.max_job_attempts:
-            job["attempt"] = job.get("attempt", 1) + 1
-            log.warning("retrying job", extra={**extra, "code": exc.code})
-            _progress(db_id, stage="retrying")
-            _edit(tg, job, messages.RETRYING)
-            time.sleep(2 * job["attempt"])
-            store.enqueue(job)
+        if exc.code == "E-FAILED" and _retry(job, tg, extra, exc.code):
             return
         _fail(job, exc.code, tg, extra, detail=str(exc))
 
     except TelegramError as exc:
-        # Telegram rejects oversized uploads with HTTP 413
-        code = "E-TOOBIG" if "413" in str(exc) or "too" in str(exc).lower() else "E-FAILED"
-        _fail(job, code, tg, extra, detail=str(exc))
+        if _too_big(exc):
+            _fail(job, "E-TOOBIG", tg, extra, detail=str(exc))
+        elif _transient(exc) and _retry(job, tg, extra, "E-FAILED"):
+            return
+        else:
+            _fail(job, "E-FAILED", tg, extra, detail=str(exc))
+
+    except httpx.HTTPError as exc:   # network trouble while talking to Telegram
+        if not _retry(job, tg, extra, "E-NETWORK"):
+            _fail(job, "E-FAILED", tg, extra, detail=str(exc))
 
     except Exception as exc:
         log.exception("unexpected worker error", extra=extra)
@@ -97,6 +106,50 @@ def process(job: dict, tg: TelegramClient) -> None:
     finally:
         if not keep_workdir:
             shutil.rmtree(workdir, ignore_errors=True)  # media is never kept (NFR-07)
+
+
+def _too_big(exc: TelegramError) -> bool:
+    """Telegram refused the upload for its size (HTTP 413 "Request Entity Too Large"). Matched on
+    the error code; the text is only a fallback when Telegram sent no JSON body (no code).
+    Never match a bare "too": a 429 says "Too Many Requests"."""
+    if exc.code is not None:
+        return exc.code == 413
+    text = str(exc).lower()
+    return "413" in text or "too large" in text
+
+
+def _transient(exc: TelegramError) -> bool:
+    """Worth another attempt: flood control left after the client's own waits, or a server error."""
+    return exc.code is None or exc.code == 429 or exc.code >= 500
+
+
+def _retry(job: dict, tg: TelegramClient, extra: dict, code: str) -> bool:
+    """Re-enqueue with backoff while attempts are left (MAX_JOB_ATTEMPTS, 3 = two retries)."""
+    s = get_settings()
+    if job.get("attempt", 1) >= s.max_job_attempts:
+        return False
+    job["attempt"] = job.get("attempt", 1) + 1
+    log.warning("retrying job", extra={**extra, "code": code})
+    _progress(job["db_id"], stage="retrying")
+    _edit(tg, job, messages.RETRYING)
+    time.sleep(2 * job["attempt"])
+    store.enqueue(job)
+    return True
+
+
+def lower_quality(quality: int | None) -> int | None:
+    """Next rung down the ladder for a file that was too big. None (default format, <=720p) -> 480."""
+    lower = [q for q in QUALITY_LADDER if q < (quality or 720)]
+    return max(lower) if lower else None
+
+
+def _bulk_final(job: dict, status: str, code: str | None = None) -> None:
+    if not job.get("bulk_id"):
+        return
+    try:
+        batches.item_final(job["bulk_id"], job["bulk_idx"], job["token"], status, code)
+    except Exception:
+        log.exception("could not report bulk item", extra={"req_id": job["db_id"]})
 
 
 _UNSAFE_NAME = re.compile(r'[\x00-\x1f\x7f/\\:*?"<>|]+')
@@ -147,25 +200,28 @@ def _finish_cancelled(job: dict, tg: TelegramClient) -> None:
     store.finish_request(job["db_id"], "cancelled")
     _progress(job["db_id"], stage="cancelled")
     _edit(tg, job, messages.CANCELLED)
+    _bulk_final(job, "cancelled")
 
 
 def _fail(job: dict, code: str, tg: TelegramClient, extra: dict, detail: str = "") -> None:
     s = get_settings()
+    if job.get("bulk_id") and code == "E-TOOBIG" and job["fmt"] == "video":
+        lower = lower_quality(job.get("quality"))
+        if lower is not None:   # over the upload limit: same video, smaller rendition
+            log.warning("bulk item too big, trying lower quality", extra={**extra, "code": f"q={lower}"})
+            job.update(quality=lower, attempt=1)
+            _progress(job["db_id"], stage="retrying", quality=lower)
+            store.enqueue(job)
+            return
     log.error("job failed", extra={**extra, "code": code})
     if detail:
         log.error("failure detail: %s", detail[:500], extra=extra)
     store.finish_request(job["db_id"], "failed", error_code=code)
     _progress(job["db_id"], stage="failed", error_code=code)
-    text = messages.error(code, ref=job["db_id"][:8], limit_mb=s.max_upload_mb)
-    if job.get("message_id") is None and job.get("delivery", "chat") == "chat" and job.get("chat_id"):
-        # Profile-batch video: no status message to edit, so tell the chat which one failed.
-        try:
-            tg.send_message(job["chat_id"], messages.batch_item_failed(
-                code, job.get("title") or "", ref=job["db_id"][:8], limit_mb=s.max_upload_mb))
-        except TelegramError:
-            log.warning("could not report batch failure", extra=extra)
+    if job.get("bulk_id"):   # reported once, in the job's final report (no message per video)
+        _bulk_final(job, "toobig" if code == "E-TOOBIG" else "failed", code)
         return
-    _edit(tg, job, text)
+    _edit(tg, job, messages.error(code, ref=job["db_id"][:8], limit_mb=s.max_upload_mb))
 
 
 def _safe_process(job: dict, tg: TelegramClient) -> None:
@@ -173,6 +229,7 @@ def _safe_process(job: dict, tg: TelegramClient) -> None:
         process(job, tg)
     except Exception:
         log.exception("job crashed outside handler")
+        _bulk_final(job, "failed", "E-FAILED")   # never leave a bulk batch waiting on it
 
 
 def clean_temp_dir() -> None:
@@ -207,9 +264,10 @@ class WorkerPool:
             t = threading.Thread(target=self._loop, name=f"worker-{i}", daemon=True)
             t.start()
             self._threads.append(t)
-        t = threading.Thread(target=self._janitor, name="janitor", daemon=True)
-        t.start()
-        self._threads.append(t)
+        for target, name in ((self._janitor, "janitor"), (self._dispatcher, "batch-dispatcher")):
+            t = threading.Thread(target=target, name=name, daemon=True)
+            t.start()
+            self._threads.append(t)
         log.info("workers started", extra={"code": f"concurrency={self.concurrency}"})
 
     def _loop(self) -> None:
@@ -226,6 +284,11 @@ class WorkerPool:
                     log.info("expired files removed")
             except Exception:
                 log.exception("file sweep failed")
+
+    def _dispatcher(self) -> None:
+        """Advance TikTok profile bulk jobs: batch by batch, BATCH_CONCURRENCY videos at a time."""
+        while not self._stop.wait(1):
+            batches.tick(self.tg)   # never raises: errors are logged per batch
 
     def alive(self) -> bool:
         return bool(self._threads) and all(t.is_alive() for t in self._threads)

@@ -1,8 +1,20 @@
-"""Thin Telegram Bot API client. All calls go through `call`, which unwraps errors."""
+"""Thin Telegram Bot API client. All calls go through `call`, which unwraps errors.
+
+Sends to a chat (messages, files, edits) are throttled: at most one per `min_interval` seconds per
+chat, so a bulk job never trips Telegram's flood control. If Telegram still answers 429, the call
+waits out `retry_after` (up to `max_retry_after`) and tries again, at most SEND_ATTEMPTS times.
+A thread that must stay responsive (the poller: every user's updates wait behind it) lowers that
+cap for itself with limit_waits_for_current_thread(); longer flood waits then fail fast there.
+"""
 
 import os
+import threading
+import time
 
 import httpx
+
+SEND_ATTEMPTS = 3
+_THROTTLED = frozenset({"sendMessage", "sendVideo", "sendAudio", "sendDocument", "editMessageText"})
 
 
 class TelegramError(Exception):
@@ -15,9 +27,46 @@ class TelegramError(Exception):
 
 
 class TelegramClient:
-    def __init__(self, token: str):
+    def __init__(self, token: str, min_interval: float = 0.0, max_retry_after: int = 60, sleep=time.sleep):
         self.base = f"https://api.telegram.org/bot{token}"
         self.http = httpx.Client(timeout=httpx.Timeout(120.0))
+        self.min_interval = min_interval
+        self.max_retry_after = max_retry_after
+        self._sleep = sleep
+        self._gate = threading.Lock()
+        self._next_slot: dict[int, float] = {}   # chat_id -> monotonic time of its next free slot
+        self._local = threading.local()          # per-thread override of max_retry_after
+
+    def limit_waits_for_current_thread(self, max_retry_after: int) -> None:
+        """Cap 429 waits for calls made from the calling thread only (see module docstring)."""
+        self._local.max_retry_after = max_retry_after
+
+    def _wait_turn(self, chat_id) -> None:
+        """Reserve the chat's next send slot, then sleep until it. Threads queue up fairly."""
+        if not self.min_interval or chat_id is None:
+            return
+        with self._gate:
+            now = time.monotonic()
+            slot = max(now, self._next_slot.get(chat_id, 0.0))
+            self._next_slot[chat_id] = slot + self.min_interval
+            if len(self._next_slot) > 5000:   # bound memory: forget chats whose slot passed
+                self._next_slot = {k: v for k, v in self._next_slot.items() if v > now}
+        if slot > now:
+            self._sleep(slot - now)
+
+    def _send(self, method: str, chat_id, post):
+        """post() -> httpx.Response. Throttled per chat; 429 retry_after honoured."""
+        for attempt in range(1, SEND_ATTEMPTS + 1):
+            if method in _THROTTLED:
+                self._wait_turn(chat_id)
+            try:
+                return self._unwrap(post())
+            except TelegramError as exc:
+                wait = exc.retry_after or 0
+                cap = getattr(self._local, "max_retry_after", self.max_retry_after)
+                if exc.code != 429 or attempt == SEND_ATTEMPTS or not 0 < wait <= cap:
+                    raise
+                self._sleep(wait + 0.5)
 
     def _unwrap(self, resp: httpx.Response):
         try:
@@ -30,7 +79,8 @@ class TelegramClient:
         return data["result"]
 
     def call(self, method: str, **params):
-        return self._unwrap(self.http.post(f"{self.base}/{method}", json=params))
+        return self._send(method, params.get("chat_id"),
+                          lambda: self.http.post(f"{self.base}/{method}", json=params))
 
     # --- long polling (app/poller.py) ---
 
@@ -52,10 +102,14 @@ class TelegramClient:
             params["reply_markup"] = reply_markup
         return self.call("sendMessage", **params)
 
-    def edit_message(self, chat_id: int, message_id: int, text: str) -> None:
+    def edit_message(self, chat_id: int, message_id: int, text: str, reply_markup: dict | None = None) -> None:
+        """Edit a bot message. reply_markup None removes the inline keyboard."""
+        params = {"chat_id": chat_id, "message_id": message_id, "text": text, "parse_mode": "HTML",
+                  "disable_web_page_preview": True}
+        if reply_markup:
+            params["reply_markup"] = reply_markup
         try:
-            self.call("editMessageText", chat_id=chat_id, message_id=message_id,
-                      text=text, parse_mode="HTML", disable_web_page_preview=True)
+            self.call("editMessageText", **params)
         except TelegramError as exc:
             if "not modified" not in str(exc):
                 raise
@@ -74,8 +128,11 @@ class TelegramClient:
             button = {"type": "commands"}
         self.call("setChatMenuButton", menu_button=button)
 
-    def answer_callback(self, callback_id: str) -> None:
-        self.call("answerCallbackQuery", callback_query_id=callback_id)
+    def answer_callback(self, callback_id: str, text: str | None = None) -> None:
+        params = {"callback_query_id": callback_id}
+        if text:
+            params["text"] = text
+        self.call("answerCallbackQuery", **params)
 
     def send_cached(self, chat_id: int, fmt: str, file_id: str, caption: str) -> None:
         method, field = ("sendAudio", "audio") if fmt == "audio" else ("sendVideo", "video")
@@ -90,11 +147,9 @@ class TelegramClient:
             method, field, mime = "sendVideo", "video", "video/mp4"
             data = {"chat_id": str(chat_id), "caption": caption, "parse_mode": "HTML",
                     "supports_streaming": "true"}
-        with open(path, "rb") as fh:
-            resp = self.http.post(
-                f"{self.base}/{method}",
-                data=data,
-                files={field: (os.path.basename(path), fh, mime)},
-            )
-        result = self._unwrap(resp)
+        def post():   # reopened on every attempt: a 429 retry must upload from the start
+            with open(path, "rb") as fh:
+                return self.http.post(f"{self.base}/{method}", data=data,
+                                      files={field: (os.path.basename(path), fh, mime)})
+        result = self._send(method, chat_id, post)
         return result[field]["file_id"]

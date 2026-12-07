@@ -3,7 +3,7 @@
 import logging
 import secrets
 
-from . import jobs, messages, store
+from . import batches, jobs, messages, store
 from .config import get_settings
 from .tg import TelegramClient
 from .url_utils import PLATFORM_LABELS, detect_platform, extract_url
@@ -52,7 +52,7 @@ def _handle_message(msg: dict, tg: TelegramClient) -> None:
         return
 
     s = get_settings()
-    allowed, retry_after = store.rate_limit_hit(user_id, s.rate_per_minute, s.rate_per_day)
+    allowed, retry_after = store.rate_limit_hit(user_id, s.rate_per_minute, s.daily_download_limit)
     if not allowed:
         tg.send_message(chat_id, messages.rate_limited(retry_after))
         return
@@ -84,10 +84,15 @@ def _handle_command(text: str, chat_id: int, user_id: int, tg: TelegramClient) -
     elif cmd == "/terms":
         tg.send_message(chat_id, messages.terms(s.terms_url))
     elif cmd == "/status":
-        tg.send_message(chat_id, messages.status(store.usage_today(user_id), s.rate_per_day))
+        tg.send_message(chat_id, messages.status(store.usage_today(user_id), s.daily_download_limit))
     elif cmd == "/cancel":
+        # A running Mini App bulk job first: the single-job marker outlives its job (REQUEST_TTL).
+        bulk_id = batches.active_for(user_id)
         token = store.active_job(user_id)
-        if token:
+        if bulk_id:
+            batches.cancel(bulk_id, user_id)
+            tg.send_message(chat_id, messages.BULK_CANCEL_REQUESTED)
+        elif token:
             store.mark_cancel(token)
             tg.send_message(chat_id, messages.CANCEL_REQUESTED)
         else:
@@ -120,9 +125,16 @@ def _handle_admin(args: list[str], chat_id: int, user_id: int, tg: TelegramClien
 # --- inline button callbacks ---
 
 def _handle_callback(cq: dict, tg: TelegramClient) -> None:
+    user_id = (cq.get("from") or {}).get("id")
+    data = cq.get("data") or ""
+    if data.startswith(batches.CALLBACK_PREFIX):   # 🛑 Cancel on a bulk progress message
+        view = batches.cancel(data[len(batches.CALLBACK_PREFIX):], user_id)
+        running = view is not None and view["state"] == "running"
+        tg.answer_callback(cq["id"], messages.BULK_CANCEL_REQUESTED if running else messages.BULK_NOT_RUNNING)
+        return
+
     tg.answer_callback(cq["id"])  # stop the loading spinner immediately
 
-    user_id = (cq.get("from") or {}).get("id")
     msg = cq.get("message") or {}
     parts = (cq.get("data") or "").split("|")
     if len(parts) != 3 or parts[0] != "dl" or parts[1] not in FORMATS or not msg:
