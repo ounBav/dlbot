@@ -29,7 +29,7 @@ from .config import get_settings
 from .downloader import QUALITY_LADDER, DownloadError, probe
 from .tg import TelegramClient, TelegramError
 from .url_utils import PLATFORM_HOSTS, PLATFORM_LABELS, detect_platform, extract_url
-from .webapp_auth import InitDataError, validate
+from .webapp_auth import InitDataError, mint_web_token, validate, validate_login_widget, verify_web_token
 
 log = logging.getLogger("api")
 
@@ -42,6 +42,9 @@ def _no_store(response: Response) -> None:
 router = APIRouter(prefix="/api", dependencies=[Depends(_no_store)])
 # Served without initData (see module docstring), so it lives on its own router.
 files_router = APIRouter(prefix="/api")
+# Public (no Authorization header yet -- this is how dlbot-web-service gets one). Own router so it
+# never picks up the `tma`-only dependencies of `router`.
+web_auth_router = APIRouter(prefix="/api/web", dependencies=[Depends(_no_store)])
 _FILE_TOKEN = re.compile(r"^[A-Za-z0-9_-]{43}$")   # secrets.token_urlsafe(32)
 
 # "expired": the request never reached a final state and its live progress is gone
@@ -67,14 +70,23 @@ def _fail(status: int, code: str, **extra) -> HTTPException:
 
 
 def current_user(authorization: str | None = Header(default=None)) -> dict:
-    scheme, _, init_data = (authorization or "").partition(" ")
-    if scheme.lower() != "tma" or not init_data:
-        raise _fail(401, "E-AUTH")
+    scheme, _, credential = (authorization or "").partition(" ")
+    scheme = scheme.lower()
     s = get_settings()
-    try:
-        user = validate(init_data, s.bot_token, s.miniapp_auth_max_age)
-    except InitDataError as exc:
-        log.info("rejected initData", extra={"code": str(exc)})
+    if scheme == "tma" and credential:
+        try:
+            user = validate(credential, s.bot_token, s.miniapp_auth_max_age)
+        except InitDataError as exc:
+            log.info("rejected initData", extra={"code": str(exc)})
+            raise _fail(401, "E-AUTH")
+    elif scheme == "bearer" and credential and s.web_service_jwt_secret:
+        # dlbot-web-service: a JWT minted by POST /api/web/auth/telegram, not initData.
+        try:
+            user = verify_web_token(credential, s.web_service_jwt_secret)
+        except InitDataError as exc:
+            log.info("rejected web token", extra={"code": str(exc)})
+            raise _fail(401, "E-AUTH")
+    else:
         raise _fail(401, "E-AUTH")
     # Read-only on purpose: the UI polls, so writes happen only in /me and POST /downloads.
     if store.is_banned(user["id"]):
@@ -446,6 +458,43 @@ def cancel_batch(batch_id: str, user: dict = Depends(current_user)):
 def discard_scan(user: dict = Depends(current_user)):
     """The app is closing or starting over: forget the listing now instead of waiting for the TTL."""
     return {"discarded": store.drop_scan(user["id"])}
+
+
+class TelegramLoginIn(BaseModel):
+    """Fields the Telegram Login Widget hands its JS callback (minus `hash`, checked separately)."""
+    id: int
+    first_name: str = ""
+    last_name: str | None = None
+    username: str | None = None
+    photo_url: str | None = None
+    auth_date: int
+    hash: str
+
+
+@web_auth_router.post("/auth/telegram")
+def web_auth_telegram(body: TelegramLoginIn):
+    """Exchange a verified Telegram Login Widget payload for a bearer token.
+
+    dlbot-web-service calls this server-to-server right after the widget returns, then stores the
+    token in its own HttpOnly session cookie and replays it as `Authorization: Bearer <token>` on
+    every other /api/* call. The bot token and WEB_SERVICE_JWT_SECRET never leave this process.
+    """
+    s = get_settings()
+    if not s.web_service_jwt_secret:
+        raise _fail(503, "E-FAILED")
+    fields = {k: str(v) for k, v in body.model_dump(exclude={"hash"}, exclude_none=True).items()}
+    try:
+        user = validate_login_widget(fields, body.hash, s.bot_token, s.miniapp_auth_max_age)
+    except InitDataError as exc:
+        log.info("rejected login widget payload", extra={"code": str(exc)})
+        raise _fail(401, "E-AUTH")
+    if store.is_banned(user["id"]):
+        raise _fail(403, "E-BANNED")
+    _remember(user)
+    ttl = s.web_session_ttl_days * 86400
+    token = mint_web_token(user, s.web_service_jwt_secret, ttl)
+    log.info("web login", extra={"user_id": user["id"]})
+    return {"token": token, "expires_in": ttl, "user": user}
 
 
 @files_router.api_route("/files/{token}", methods=["GET", "HEAD"])

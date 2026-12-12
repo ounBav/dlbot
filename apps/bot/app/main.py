@@ -106,7 +106,8 @@ app.add_middleware(
     max_age=600,
 )
 app.include_router(api.router)
-app.include_router(api.files_router)   # Mini App "save to device" links (token, no initData)
+app.include_router(api.files_router)      # Mini App "save to device" links (token, no initData)
+app.include_router(api.web_auth_router)   # dlbot-web-service login (Telegram Login Widget)
 
 
 @app.api_route("/health", methods=["GET", "HEAD"])

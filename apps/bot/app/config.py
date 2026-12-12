@@ -72,6 +72,11 @@ class Settings(BaseSettings):
     profile_scan_rate_per_minute: int = 3
     profile_scan_attempts: int = 2
 
+    # dlbot-web-service (separate Nuxt app, browser-facing, Telegram Login Widget auth instead of
+    # initData). Empty secret = that login route refuses requests (501); the Mini App is unaffected.
+    web_service_jwt_secret: str = ""
+    web_session_ttl_days: int = 7
+
     @property
     def admin_id_set(self) -> set[int]:
         return {int(x) for x in self.admin_ids.split(",") if x.strip().isdigit()}
