@@ -94,7 +94,7 @@ async def lifespan(_: FastAPI):
     tg_client.http.close()
 
 
-app = FastAPI(title="Media Downloader Bot", docs_url=None, redoc_url=None, lifespan=lifespan)
+app = FastAPI(title="Media Downloader Bot", docs_url="/docs", redoc_url="/redoc", lifespan=lifespan)
 
 # The Mini App is a separate static site, so its origin must be allowed explicitly.
 # Auth is a header (no cookies), so credentials stay off.
