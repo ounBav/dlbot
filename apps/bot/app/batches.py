@@ -130,6 +130,11 @@ def _view(job: dict, full: bool) -> dict:
 
 # --------------------------------------------------------------------------- create / resume
 
+# "Never edited" for the progress-edit throttle. Not 0.0: time.monotonic() counts from boot, so
+# on a machine up for less than BULK_PROGRESS_EDIT_SEC the first edit would be throttled away.
+NEVER_EDITED = float("-inf")
+
+
 def create(job_id: str, user_id: int, username: str, videos: list[dict], status_message_id: int | None) -> dict:
     """Register a new bulk job (nothing queued yet; the next tick() starts it). Returns the job."""
     s = get_settings()
@@ -144,7 +149,7 @@ def create(job_id: str, user_id: int, username: str, videos: list[dict], status_
                   for i, v in enumerate(videos)],
     }
     _persist("insert", job)
-    job.update(_last_edit=0.0, _dirty=True, _resumed=False)
+    job.update(_last_edit=NEVER_EDITED, _dirty=True, _resumed=False)
     with _lock:
         _jobs[job_id] = job
     return job
@@ -166,7 +171,7 @@ def resume() -> int:
         _persist("move_status", job["id"], RUNNING, PENDING)
         if job["cancelled"]:
             _persist("move_status", job["id"], PENDING, "cancelled")
-        job.update(_last_edit=0.0, _dirty=True, _resumed=True)
+        job.update(_last_edit=NEVER_EDITED, _dirty=True, _resumed=True)
         with _lock:
             _jobs[job["id"]] = job
         log.info("bulk job resumed", extra={"user_id": job["user_id"], "platform": "tiktok",
