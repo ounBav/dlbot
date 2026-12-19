@@ -77,6 +77,12 @@ class Settings(BaseSettings):
     web_service_jwt_secret: str = ""
     web_session_ttl_days: int = 7
 
+    # Douyin (app/douyin.py): path to a Netscape-format cookie file holding a fresh, NOT logged-in
+    # Douyin session (s_v_web_id). yt-dlp's Douyin extractor is refused (E-BLOCKED) without one.
+    # Empty = no cookies. Read-only: each yt-dlp call works on its own private temporary copy.
+    # Owner decision, 2026-12-19. Never commit the file; on Render use a Secret File.
+    douyin_cookies_file: str = ""
+
     @property
     def admin_id_set(self) -> set[int]:
         return {int(x) for x in self.admin_ids.split(",") if x.strip().isdigit()}

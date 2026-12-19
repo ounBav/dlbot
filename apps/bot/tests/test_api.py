@@ -201,7 +201,7 @@ def test_me_describes_limits_and_platforms(env):
     client, _, _ = env
     body = client.get("/api/me").json()
     assert body["limit_per_minute"] == 5 and body["max_upload_mb"] == 50
-    assert {p["key"] for p in body["platforms"]} == {"youtube", "tiktok", "facebook"}
+    assert {p["key"] for p in body["platforms"]} == {"youtube", "tiktok", "facebook", "douyin"}
     youtube = next(p for p in body["platforms"] if p["key"] == "youtube")
     assert "youtu.be" in youtube["hosts"] and youtube["label"] == "YouTube"
 

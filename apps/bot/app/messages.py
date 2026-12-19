@@ -4,14 +4,14 @@ import html
 
 WELCOME = (
     "👋 <b>Welcome!</b>\n"
-    "Send me a public link from TikTok, YouTube or Facebook and I'll send the "
+    "Send me a public link from TikTok, Douyin, YouTube or Facebook and I'll send the "
     "video or audio back to you.\n\n"
     "Use /help for details. Only download content you have the right to use: /terms"
 )
 
 HELP = (
     "<b>How to use this bot</b>\n"
-    "1. Paste a public TikTok, YouTube or Facebook video link.\n"
+    "1. Paste a public TikTok, Douyin, YouTube or Facebook video link.\n"
     "2. Choose 🎬 Video or 🎵 Audio.\n"
     "3. Wait for the file to arrive.\n\n"
     "<b>Commands</b>\n"
@@ -24,9 +24,9 @@ HELP = (
     "Files up to 50 MB. Private or login-only videos are not supported."
 )
 
-UNKNOWN_TEXT = "🔗 Send me a TikTok, YouTube or Facebook link. Type /help for help."
+UNKNOWN_TEXT = "🔗 Send me a TikTok, Douyin, YouTube or Facebook link. Type /help for help."
 UNKNOWN_COMMAND = "❓ Unknown command. Type /help to see what I can do."
-UNSUPPORTED = "❌ I can't read that link. I support public TikTok, YouTube and Facebook videos."
+UNSUPPORTED = "❌ I can't read that link. I support public TikTok, Douyin, YouTube and Facebook videos."
 BANNED = "🚫 Your access to this bot has been restricted. Contact the administrator."
 EXPIRED = "⌛ This request has expired. Send the link again."
 QUEUED = "⏳ Added to the queue…"
@@ -113,11 +113,28 @@ BOT_COMMANDS = [
 ]
 
 ERROR_TEXT = {
-    "E-UNSUPPORTED": "❌ I can't read that link. I support public TikTok, YouTube and Facebook videos.",
+    "E-UNSUPPORTED": "❌ I can't read that link. I support public TikTok, Douyin, YouTube and Facebook videos.",
     "E-PRIVATE": "🔒 This video is private or needs a login, so I can't download it.",
     "E-TOOBIG": "📦 That file is over {limit} MB. Try the 🎵 Audio option instead.",
     "E-FAILED": "⚠️ Something went wrong on my side. Please try again later.",
+    # The platform refused this server (Douyin without a fresh session cookie). Not retried.
+    "E-BLOCKED": "🚧 The site is refusing our server right now, so I can't download this video. Please try again later.",
 }
+
+
+def downloading_info(title: str, creator: str, platform_label: str, duration_s: int) -> str:
+    """Chat status while downloading, once the metadata is known (worker.INFO_PLATFORMS)."""
+    lines = ["⬇️ Downloading…"]
+    if title:
+        lines.append(f"<b>{html.escape(title[:200])}</b>")
+    meta = [platform_label]
+    if creator:
+        meta.append(html.escape(creator[:100]))
+    if duration_s > 0:
+        minutes, seconds = divmod(duration_s, 60)
+        meta.append(f"{minutes}:{seconds:02d}")
+    lines.append(" · ".join(meta))
+    return "\n".join(lines)
 
 
 def choose_format(platform_label: str) -> str:

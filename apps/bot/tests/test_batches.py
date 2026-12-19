@@ -165,6 +165,12 @@ def test_progress_edits_are_throttled(env, monkeypatch):
     assert len(tg.edits) == first + 1
 
 
+
+def test_restart_edit_does_not_depend_on_machine_uptime(env, monkeypatch):
+    """A fresh CI runner or server: monotonic() is far below BULK_PROGRESS_EDIT_SEC (3600 here)."""
+    monkeypatch.setattr(batches.time, "monotonic", lambda: 1.0)
+    test_restart_mid_job_resumes_from_the_unfinished_batch(env)
+
 def test_report_is_split_to_fit_telegram():
     failed = [{"url": f"https://www.tiktok.com/@abc/video/{7000000000000000000 + i}", "status": "failed",
                "error_code": "E-FAILED"} for i in range(300)]

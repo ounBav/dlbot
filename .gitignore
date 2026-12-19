@@ -1,4 +1,6 @@
 .env
+# Douyin session cookie file (DOUYIN_COOKIES_FILE): a secret, never committed.
+*cookies*.txt
 __pycache__/
 *.pyc
 .venv/

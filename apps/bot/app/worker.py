@@ -57,6 +57,7 @@ def process(job: dict, tg: TelegramClient) -> None:
             on_progress=lambda stage, frac: _progress(
                 db_id, stage=stage, **({} if frac is None else {"progress": f"{frac:.3f}"})),
             is_cancelled=lambda: store.is_cancelled(token),
+            on_info=lambda info: _show_info(tg, job, info),
         )
 
         if store.is_cancelled(token):  # cancel requested during download
@@ -176,6 +177,25 @@ def _publish_file(job: dict, result, workdir: str) -> bool:
     return True
 
 
+# Platforms whose chat status message shows the video's metadata once yt-dlp has read it.
+# Douyin only for now: the other platforms keep their existing wording.
+INFO_PLATFORMS = {"douyin"}
+
+
+def _show_info(tg: TelegramClient, job: dict, info: dict) -> None:
+    """Metadata is known, the media download is starting: record the title, and for INFO_PLATFORMS
+    show title/creator/duration in the chat status message. Best effort (never fails the job)."""
+    title = info.get("title")
+    if isinstance(title, str) and title:
+        _progress(job["db_id"], title=title[:200])
+    if job["platform"] not in INFO_PLATFORMS:
+        return
+    creator = info.get("channel") or info.get("uploader") or ""
+    _edit(tg, job, messages.downloading_info(
+        title or "", creator if isinstance(creator, str) else "",
+        PLATFORM_LABELS[job["platform"]], int(info.get("duration") or 0)))
+
+
 def _progress(db_id: str, **fields) -> None:
     """Best effort: the Mini App's live view must never break a job."""
     try:
@@ -233,12 +253,15 @@ def _safe_process(job: dict, tg: TelegramClient) -> None:
 
 
 def clean_temp_dir() -> None:
-    """Remove job folders left behind by a crash or a hard restart."""
+    """Remove job folders and Douyin cookie copies left behind by a crash or a hard restart."""
     root = get_settings().temp_dir
     os.makedirs(root, exist_ok=True)
     for name in os.listdir(root):
+        path = os.path.join(root, name)
         if name.startswith("job-"):
-            shutil.rmtree(os.path.join(root, name), ignore_errors=True)
+            shutil.rmtree(path, ignore_errors=True)
+        elif name.startswith("ck-") and os.path.isfile(path):   # Douyin cookie copies (downloader)
+            os.remove(path)
 
 
 def sweep_files() -> int:

@@ -224,6 +224,9 @@ def media_info(body: InfoIn, user: dict = Depends(current_user)):
         "thumbnail": info.thumbnail,
         "has_video": info.has_video,
         "qualities": info.qualities,
+        # Null when the extractor did not return them (never guessed).
+        "video_id": info.video_id,
+        "description": info.description,
     }
 
 

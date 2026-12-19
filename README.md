@@ -1,6 +1,6 @@
 # Media Downloader Bot
 
-Telegram bot that downloads public TikTok, YouTube and Facebook videos (or their audio) and sends them back. Built for Render as **one web service**: a Telegram long-polling loop and the download workers run in the same process (FastAPI only serves `/health` and the Mini App API). No database and no Redis: state (queue, cache, rate limits, bans, request log) is an in-memory singleton in `app/store.py`, so it resets on every restart/redeploy.
+Telegram bot that downloads public TikTok, Douyin, YouTube and Facebook videos (or their audio) and sends them back. Built for Render as **one web service**: a Telegram long-polling loop and the download workers run in the same process (FastAPI only serves `/health` and the Mini App API). No database and no Redis: state (queue, cache, rate limits, bans, request log) is an in-memory singleton in `app/store.py`, so it resets on every restart/redeploy.
 
 Flow: link → 🎬/🎵 buttons → job queued in memory → worker thread downloads with yt-dlp into `tmp/job-*/` → file sent to Telegram → the job folder is deleted (always, in `finally`).
 

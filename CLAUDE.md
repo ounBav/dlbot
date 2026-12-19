@@ -1,6 +1,6 @@
 # CLAUDE.md — Media Downloader Bot (v1 / MVP)
 
-Telegram bot: user sends a public TikTok, YouTube or Facebook link → bot offers 🎬 Video / 🎵 Audio → bot downloads with yt-dlp and sends the file back. No media is stored after delivery.
+Telegram bot: user sends a public TikTok, Douyin, YouTube or Facebook link → bot offers 🎬 Video / 🎵 Audio → bot downloads with yt-dlp and sends the file back. No media is stored after delivery.
 Mini App: same pipeline, plus preview, quality pick and "Save to device": the finished file is served from `/api/files/<token>` (random 32-byte token) for `FILE_TTL_MIN` (15 min), then deleted (owner decision, 2026-11-22).
 Mini App "TikTok profile" tab: enter `@username`, list the last 10/50/100/all (cap `PROFILE_MAX_VIDEOS`, default 500) public videos with yt-dlp flat extraction (no download), pick videos (or **Select all**: every listed video, up to `PROFILE_MAX_SEND`, default 500), and the bot sends them to the chat. The selection becomes one **bulk job** (`app/batches.py`) split into batches of `BATCH_SIZE` (default 10), processed in order: batch N+1 starts only when every video of batch N is final; inside a batch at most `BATCH_CONCURRENCY` (default 2) videos are queued at once. One edited progress message in the chat ("Batch 7/50 · 63/500 done · 2 failed", with a 🛑 Cancel button) and one final report of the links not sent. Failed videos retry up to `MAX_JOB_ATTEMPTS`; files over `MAX_UPLOAD_MB` fall back 720→480→360p, then are listed as links. One running job per user (`E-BUSY` with its id); cancel drops pending videos and refunds their quota. Bulk-job state (job id, video list, current batch index, per-video status) is written to Postgres (Neon free tier, `DATABASE_URL`, `app/jobstore.py`) so a restart resumes the job from its unfinished batch (owner decision, 2026-11-24: the only durable state; everything else stays in memory). The listing itself is one-time, in memory only: dropped on send, new search, Back, app close (`pagehide` → discard), after `PROFILE_SCAN_TTL_MIN`, or on restart (owner decision, 2026-11-22; this is the one approved exception to "no playlists/channels").
 
@@ -58,6 +58,7 @@ queue ──get──▶ WorkerPool threads (app/worker.py, same process)
 | `app/store.py` | All state: in-memory `MemoryStore` singleton (queue, pending requests, cache, rate limit, cancel, users/bans, request log, stats) |
 | `app/messages.py` | **All user-facing text.** Never hard-code user strings elsewhere. |
 | `app/url_utils.py` | URL extraction, host allow-list, `url_hash` |
+| `app/douyin.py` | Douyin links (cookies: `DOUYIN_COOKIES_FILE`, applied in `downloader._source`): video id parsing (`/video/<id>`, `/share/video/<id>`, `?modal_id=`), `v.douyin.com` short-link resolution (manual redirects, Douyin hosts + https only, no cookies), canonical `www.douyin.com/video/<id>`. Called by `downloader._source` on the worker/probe threads, never on the poller. yt-dlp runs with `allowed_extractors=["douyin"]` for these. |
 | `app/config.py` | `Settings` (pydantic-settings), read from env / `.env` |
 | `app/log.py` | JSON logging. Pass `extra={"req_id", "user_id", "platform", "code"}`. |
 | `app/api.py` | Mini App HTTP API under `/api` (me, info preview, create/list/get/cancel downloads, `files/<token>`). Read-only on polls. |
@@ -86,7 +87,7 @@ Mini App job stages (store progress `job:<db_id>`, then the request log): `queue
 ### Job payload (in-memory `queue.Queue` in `store`)
 
 ```json
-{"token": "...", "db_id": "uuid", "fmt": "video|audio", "url": "...", "platform": "youtube|tiktok|facebook",
+{"token": "...", "db_id": "uuid", "fmt": "video|audio", "url": "...", "platform": "youtube|tiktok|facebook|douyin",
  "user_id": 123, "chat_id": 123, "message_id": 456, "attempt": 1}
 ```
 
@@ -97,6 +98,7 @@ Mini App job stages (store progress `job:<db_id>`, then the request log): `queue
 | `E-UNSUPPORTED` | Host not allowed or extractor cannot read link | no |
 | `E-PRIVATE` | Private, members-only, age-gated, login required | no |
 | `E-TOOBIG` | Over `MAX_UPLOAD_MB` (download or Telegram 413) | no |
+| `E-BLOCKED` | The platform refuses this server (Douyin: "fresh cookies are needed") | no |
 | `E-FAILED` | Anything else (network, extractor break, unexpected) | yes, up to `MAX_JOB_ATTEMPTS` |
 
 Mini App profile tab only (`/api/tiktok/*`): `E-USERNAME` (bad handle), `E-PROFILE` (unknown profile or TikTok refused; retried `PROFILE_SCAN_ATTEMPTS` times), `E-NOVIDEOS`, `E-SCANGONE` (listing expired/used), `E-TOOMANY` (`max`), `E-QUOTA` (`remaining`: batch larger than today's quota left). A batch counts against the daily limit only (all or nothing, `store.reserve_daily`); the per-minute window does not apply.
@@ -107,7 +109,7 @@ Reference IDs from the system analysis. Implement and test each.
 
 | ID | Requirement | Current status in scaffold |
 |---|---|---|
-| FR-01 | Detect TikTok/YouTube/Facebook links, incl. short links | Done (`url_utils`). Test short links for real. |
+| FR-01 | Detect TikTok/YouTube/Facebook/Douyin links, incl. short links | Done (`url_utils`, `douyin`). Test short links for real. |
 | FR-02 | Inline keyboard 🎬 Video / 🎵 Audio | Done |
 | FR-03 | Download, send with caption | Done (verify end-to-end) |
 | FR-04 | TikTok no-watermark when the extractor exposes it; otherwise say so | **TODO** (see Phase 3) |
@@ -135,7 +137,7 @@ Commands: `/start /help /status /cancel /terms /admin`. Plus `/language` when FR
 ## 6. Boundaries (do NOT do without asking)
 
 - Do not store downloaded media beyond the job. Only exception: Mini App "save to device" files, kept on the instance's temp disk for `FILE_TTL_MIN` (owner decision, 2026-11-22). No S3, no persistent volumes for media.
-- Do not add DRM, login, cookie, or proxy bypass code. If YouTube blocks datacenter IPs, the decision goes back to the owner (see Open Questions).
+- Do not add DRM, login, cookie, or proxy bypass code. If YouTube blocks datacenter IPs, the decision goes back to the owner (see Open Questions). One approved exception (owner decision, 2026-12-19): `DOUYIN_COOKIES_FILE`, an operator-supplied, not-logged-in Douyin session cookie file, passed to yt-dlp for Douyin URLs only, as a private per-call temp copy (`ck-*` in `TEMP_DIR`, deleted after the call and on startup). Never log its contents, never serve it, never use it for other platforms.
 - Do not add group chat support, payments, a web UI, or playlists/channels. Exception: the Mini App TikTok profile tab (owner decision, 2026-11-22, see top).
 - Do not add MQTT.
 - Do not commit `.env` or any secret. Secrets belong in Render env vars.
@@ -213,6 +215,7 @@ Each phase ends with a verification gate. Do not start the next phase until the 
 | Q3 | Legal owner, takedown contact, terms text | `TERMS_URL` env var; copy in `messages.terms` |
 | Q4 | YouTube length limit in v1 | None enforced yet. Add `MAX_YOUTUBE_SECONDS` if decided. |
 | Q5 | Languages | English only. Khmer is requested in Phase 4. |
+| Q6 | Douyin needs a fresh anonymous `s_v_web_id` cookie (yt-dlp `DouyinIE`) | **Decided 2026-12-19:** optional `DOUYIN_COOKIES_FILE` (Render Secret File). Unset = Douyin is `E-BLOCKED`. A stale file logs `douyin refused the request: cookie file rejected, refresh it`. |
 
 ## 10. Definition of done (for any task)
 
