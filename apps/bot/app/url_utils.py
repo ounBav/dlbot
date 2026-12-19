@@ -8,9 +8,12 @@ PLATFORM_HOSTS: dict[str, set[str]] = {
     "youtube": {"youtube.com", "www.youtube.com", "m.youtube.com", "youtu.be"},
     "tiktok": {"tiktok.com", "www.tiktok.com", "m.tiktok.com", "vm.tiktok.com", "vt.tiktok.com"},
     "facebook": {"facebook.com", "www.facebook.com", "m.facebook.com", "web.facebook.com", "fb.watch"},
+    # Every Douyin link is rebuilt as www.douyin.com/video/<id> before yt-dlp sees it (app/douyin.py).
+    "douyin": {"douyin.com", "www.douyin.com", "m.douyin.com", "v.douyin.com",
+               "iesdouyin.com", "www.iesdouyin.com"},
 }
 
-PLATFORM_LABELS = {"youtube": "YouTube", "tiktok": "TikTok", "facebook": "Facebook"}
+PLATFORM_LABELS = {"youtube": "YouTube", "tiktok": "TikTok", "facebook": "Facebook", "douyin": "Douyin"}
 
 
 def extract_url(text: str) -> str | None:

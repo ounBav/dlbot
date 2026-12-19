@@ -1,10 +1,13 @@
 """yt-dlp wrapper. No shell is ever used; URLs are validated upstream by url_utils."""
 
+import contextlib
 import glob
 import logging
 import os
+import shutil
+import tempfile
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeout
 from dataclasses import dataclass, field
@@ -38,6 +41,9 @@ class MediaInfo:
     thumbnail: str | None
     has_video: bool
     qualities: list[int] = field(default_factory=list)
+    # Only what the extractor returned; never filled in with guesses.
+    video_id: str | None = None
+    description: str | None = None
 
 
 class DownloadError(Exception):
@@ -53,6 +59,10 @@ def classify_error(message: str) -> str:
         return "E-TOOBIG"
     if "unsupported url" in m:
         return "E-UNSUPPORTED"
+    # Douyin's web API refuses requests without a fresh anonymous session cookie (s_v_web_id).
+    # Not a private video and not worth retrying: the platform is refusing this server.
+    if "fresh cookies" in m:
+        return "E-BLOCKED"
     if any(k in m for k in ("private video", "members only", "sign in", "login",
                             "age-restricted", "confirm your age")):
         return "E-PRIVATE"
@@ -70,6 +80,75 @@ def classify_probe_error(message: str) -> str:
                             "does not exist", "not found", "http error 404")):
         return "E-UNAVAILABLE"
     return classify_error(message)
+
+
+COOKIE_FILE_MAX_BYTES = 256 * 1024
+_COOKIE_PREFIX = "ck-"   # leftovers removed on startup by worker.clean_temp_dir
+
+
+def _douyin_cookies_path() -> str:
+    from .config import get_settings
+    return get_settings().douyin_cookies_file.strip()
+
+
+@contextlib.contextmanager
+def _cookie_copy(path: str) -> Iterator[str | None]:
+    """A private temporary copy of the operator's cookie file, deleted afterwards; None if unusable.
+
+    yt-dlp writes its cookie jar back to `cookiefile` when it closes. Concurrent workers sharing one
+    file would race, and a Render Secret File is read-only, so every call gets its own copy (0600).
+    The contents are never logged.
+    """
+    if not path:
+        yield None
+        return
+    try:
+        if not os.path.isfile(path) or os.path.getsize(path) > COOKIE_FILE_MAX_BYTES:
+            raise OSError("missing, not a file, or too large")
+        from .config import get_settings
+        tmp_dir = get_settings().temp_dir
+        os.makedirs(tmp_dir, exist_ok=True)
+        fd, copy = tempfile.mkstemp(prefix=_COOKIE_PREFIX, suffix=".txt", dir=tmp_dir)
+        with os.fdopen(fd, "wb") as dst, open(path, "rb") as src:
+            shutil.copyfileobj(src, dst)
+    except OSError as exc:
+        log.warning("douyin cookie file unusable, continuing without it",
+                    extra={"platform": "douyin", "code": type(exc).__name__})
+        yield None
+        return
+    try:
+        yield copy
+    finally:
+        with contextlib.suppress(OSError):
+            os.remove(copy)
+
+
+@contextlib.contextmanager
+def _source(url: str) -> Iterator[tuple[str, dict]]:
+    """The URL handed to yt-dlp, plus extra options for it (use as a context manager).
+
+    Douyin links are rebuilt server-side as https://www.douyin.com/video/<id> (short links resolved
+    by app/douyin.py) and only yt-dlp's Douyin extractor may run on them: no generic fallback.
+    With DOUYIN_COOKIES_FILE set, Douyin calls (and only those) get a private copy of that file.
+    """
+    from . import douyin   # imported here: douyin.py imports DownloadError from this module
+    if not douyin.is_douyin(url):
+        yield url, {}
+        return
+    canonical = douyin.canonical_url(url)
+    with _cookie_copy(_douyin_cookies_path()) as cookiefile:
+        extra = {"allowed_extractors": ["douyin"]}
+        if cookiefile:
+            extra["cookiefile"] = cookiefile
+        yield canonical, extra
+
+
+def _blocked_hint(code: str, extra: dict) -> None:
+    """Tell the operator why Douyin keeps refusing: no cookie file, or a stale one."""
+    if code == "E-BLOCKED" and "allowed_extractors" in extra:
+        log.warning("douyin refused the request: %s", "cookie file rejected, refresh it"
+                    if "cookiefile" in extra else "set DOUYIN_COOKIES_FILE",
+                    extra={"platform": "douyin", "code": code})
 
 
 def _base_options() -> dict:
@@ -158,12 +237,26 @@ def _has_video(info: dict) -> bool:
     return any(f.get("vcodec") not in (None, "none") for f in formats)
 
 
+def _text(value) -> str | None:
+    return (value.strip() or None) if isinstance(value, str) else None
+
+
+def _creator(info: dict) -> str:
+    # Douyin (yt-dlp's TikTok mapping): "channel" is the display name, "uploader" the short handle.
+    if info.get("extractor_key") == "Douyin" and info.get("channel"):
+        return info["channel"]
+    return info.get("uploader") or info.get("channel") or info.get("uploader_id") or ""
+
+
 def _probe(url: str, max_duration: int) -> MediaInfo:
-    try:
-        with yt_dlp.YoutubeDL({**_base_options(), "skip_download": True}) as ydl:
-            info = ydl.extract_info(url, download=False)
-    except YoutubeDLError as exc:
-        raise DownloadError(classify_probe_error(str(exc)), str(exc)) from exc
+    with _source(url) as (url, extra):
+        try:
+            with yt_dlp.YoutubeDL({**_base_options(), **extra, "skip_download": True}) as ydl:
+                info = ydl.extract_info(url, download=False)
+        except YoutubeDLError as exc:
+            code = classify_probe_error(str(exc))
+            _blocked_hint(code, extra)
+            raise DownloadError(code, str(exc)) from exc
     if not info:
         raise DownloadError("E-FAILED", "no metadata returned")
     info = _single_entry(info)
@@ -171,11 +264,13 @@ def _probe(url: str, max_duration: int) -> MediaInfo:
     thumb = info.get("thumbnail")
     return MediaInfo(
         title=info.get("title") or "video",
-        uploader=info.get("uploader") or info.get("channel") or info.get("uploader_id") or "",
+        uploader=_creator(info),
         duration=int(info.get("duration") or 0),
         thumbnail=thumb if isinstance(thumb, str) and thumb.startswith("https://") else None,
         has_video=_has_video(info),
         qualities=_qualities(info),
+        video_id=_text(info.get("id")),
+        description=_text(info.get("description")),
     )
 
 
@@ -260,10 +355,22 @@ def _find_output(out_dir: str) -> str:
 
 def download(url: str, fmt: str, out_dir: str, max_bytes: int, *, quality: int | None = None,
              max_duration: int = 0, on_progress: ProgressFn | None = None,
-             is_cancelled: Callable[[], bool] | None = None) -> DownloadResult:
-    """Download one video. Raises DownloadError; code E-CANCELLED when is_cancelled() turned true."""
+             is_cancelled: Callable[[], bool] | None = None,
+             on_info: Callable[[dict], None] | None = None) -> DownloadResult:
+    """Download one video. Raises DownloadError; code E-CANCELLED when is_cancelled() turned true.
+
+    on_info(info) is called once with the extracted metadata, before the media download starts
+    (the chat flow shows the title and creator while the file downloads). Its errors are ignored.
+    """
+    with _source(url) as (url, extra):
+        return _download(url, extra, fmt, out_dir, max_bytes, quality, max_duration,
+                         on_progress, is_cancelled, on_info)
+
+
+def _download(url, extra, fmt, out_dir, max_bytes, quality, max_duration, on_progress,
+              is_cancelled, on_info) -> DownloadResult:
     tracker = _Progress(on_progress, is_cancelled)
-    options = _options(fmt, out_dir, max_bytes, quality)
+    options = {**_options(fmt, out_dir, max_bytes, quality), **extra}
     options["progress_hooks"] = [tracker.download_hook]
     options["postprocessor_hooks"] = [tracker.postprocessor_hook]
     try:
@@ -273,6 +380,11 @@ def download(url: str, fmt: str, out_dir: str, max_bytes: int, *, quality: int |
                 raise DownloadError("E-FAILED", "no metadata returned")
             info = _single_entry(info)
             _check_playable(info, max_duration)   # never start a live stream or an over-long video
+            if on_info is not None:
+                try:
+                    on_info(info)
+                except Exception:
+                    log.warning("on_info callback failed")
             info = ydl.process_ie_result(info, download=True) or info
     except DownloadError:
         raise
@@ -281,7 +393,9 @@ def download(url: str, fmt: str, out_dir: str, max_bytes: int, *, quality: int |
     except YoutubeDLError as exc:
         if is_cancelled and is_cancelled():
             raise DownloadError("E-CANCELLED", str(exc)) from exc
-        raise DownloadError(classify_error(str(exc)), str(exc)) from exc
+        code = classify_error(str(exc))
+        _blocked_hint(code, extra)
+        raise DownloadError(code, str(exc)) from exc
     except Exception as exc:
         log.exception("unexpected downloader error")
         raise DownloadError("E-FAILED", str(exc)) from exc

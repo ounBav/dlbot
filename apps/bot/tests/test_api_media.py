@@ -32,7 +32,8 @@ def test_info_returns_preview(env, monkeypatch):
     assert resp.status_code == 200
     assert resp.json() == {"url": YT, "platform": "youtube", "title": "Song", "uploader": "Ann",
                            "duration": 212, "thumbnail": "https://i.ytimg.com/x.jpg",
-                           "has_video": True, "qualities": [360, 480, 720, 1080]}
+                           "has_video": True, "qualities": [360, 480, 720, 1080],
+                           "video_id": None, "description": None}
     assert calls == [YT]
 
 

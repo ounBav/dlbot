@@ -74,3 +74,8 @@ services:
       # Without it, running bulk jobs are lost on restart.
       - key: DATABASE_URL
         sync: false
+      # Douyin session cookie (Netscape format, NOT logged in). Upload the file in the dashboard as
+      # a Secret File named douyin_cookies.txt; Render mounts it read-only at /etc/secrets/.
+      # Leave unset to run without it (Douyin downloads then fail with E-BLOCKED).
+      - key: DOUYIN_COOKIES_FILE
+        sync: false
